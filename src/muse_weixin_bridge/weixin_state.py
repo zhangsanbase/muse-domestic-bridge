@@ -83,7 +83,7 @@ class WeixinState(State):
                 return item.get('ref_msg')
         return None
 
-    def ingest(self, result, user_id, max_chars=20000, *, status_provider=None, on_command=None):
+    def ingest(self, result, user_id, max_chars=20000, *, status_provider=None, filter_provider=None, on_command=None):
         # Cursor and every accepted message commit together. Replayed pages
         # cannot re-submit a Muse task; context updates also persist atomically.
         now = time.time()
@@ -153,9 +153,29 @@ class WeixinState(State):
                             self._queue_text('help:' + key, user_id,
                                 '【Muse 微信桥指令】\n'
                                 '• /status — 查看连接与队列状态\n'
+                                '• /filter — 查看或开关出站过滤（/filter on|off|reload）\n'
                                 '• /wake — 立即唤醒 Muse VM\n'
                                 '• /help — 查看此帮助\n'
                                 '支持：文字、引用回复、语音（自动转文字）、图片（单批最多 10 张）、普通文件（≤ 200 MiB）。')
+                            continue
+                        if cmd == '/filter' or cmd.startswith('/filter '):
+                            arg = cmd[7:].strip().lower()
+                            if arg in ('on', 'off'):
+                                self._put('filter_enabled', arg == 'on')
+                                if callable(filter_provider):
+                                    reply = filter_provider('status')
+                                else:
+                                    reply = '出站内容过滤已开启。' if arg == 'on' else '出站内容过滤已暂停。'
+                            elif arg in ('', 'status', 'reload'):
+                                action = 'reload' if arg == 'reload' else 'status'
+                                if callable(filter_provider):
+                                    reply = filter_provider(action)
+                                else:
+                                    enabled = bool(self.get('filter_enabled', True))
+                                    reply = f'出站内容过滤：{"已开启" if enabled else "已暂停"}。'
+                            else:
+                                reply = '用法：/filter 查看状态；/filter on 开启；/filter off 暂停；/filter reload 重载词库。'
+                            self._queue_text('filter:' + key, user_id, reply)
                             continue
                         if cmd == '/wake':
                             if callable(on_command):

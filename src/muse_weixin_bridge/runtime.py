@@ -10,6 +10,7 @@ import uuid
 
 from .bridge import Bridge
 from .config import write_private_json
+from .content_filter import DEFAULT_FILTER_NOTICE, OutboundContentFilter
 from .files import FileError, MAX_FILE_BYTES
 from .formatting import format_for_weixin, split_weixin_text
 from .muse import AuthExpired, MuseError
@@ -45,6 +46,30 @@ class WeixinBridge(Bridge):
         self._typing_wake = threading.Event()
         self._wake_lock = threading.Lock()
         self._wake_in_flight = False
+        self.content_filter = OutboundContentFilter(
+            getattr(config, 'filter_words_file', None),
+            getattr(config, 'filter_notice', DEFAULT_FILTER_NOTICE),
+        )
+
+    def _filter_enabled(self) -> bool:
+        return bool(self.state.get('filter_enabled', True))
+
+    def _format_filter_status(self, action: str = 'status') -> str:
+        if action == 'reload':
+            self.content_filter.reload(force=True)
+        stats = self.content_filter.stats()
+        enabled = self._filter_enabled()
+        state_label = '已开启' if enabled else '已暂停'
+        file_label = '已加载' if stats['exists'] else '未创建词库文件'
+        extra = f'（忽略无效正则 {stats["invalid"]} 条）' if stats['invalid'] else ''
+        header = '【出站内容过滤（已重载）】' if action == 'reload' else '【出站内容过滤】'
+        return (
+            f'{header}\n'
+            f'• 状态：{state_label}（{file_label}）\n'
+            f'• 规则：共 {stats["total"]} 条（关键词 {stats["keywords"]}｜正则 {stats["regexes"]}）{extra}\n'
+            f'• 命中替换：{self.content_filter.notice}\n'
+            f'• 指令：/filter on｜/filter off｜/filter reload'
+        )
 
     def _start_typing(self) -> None:
         if not hasattr(self.feishu, 'send_typing'):
@@ -125,6 +150,10 @@ class WeixinBridge(Bridge):
         self._stop_typing()
         with self.health_lock:
             self.health["last_muse_event_at"] = time.time()
+        if self._filter_enabled() and self.content_filter.matches(text):
+            LOG.info("weixin_outbound_filtered")
+            self.state.record_muse(event, [self.content_filter.notice])
+            return
         formatted = format_for_weixin(text) if getattr(self.config, "format_markdown", True) else text
         chunks = split_weixin_text(formatted, self.config.outbound_chunk_chars)
         self.state.record_muse(event, chunks)
@@ -142,10 +171,13 @@ class WeixinBridge(Bridge):
             weixin_status = self.health.get('weixin', 'polling')
             last_muse = self.health.get('last_muse_event_at')
         last_in = self.state.get('last_weixin_incoming_at')
+        fstats = self.content_filter.stats()
+        filter_label = f'已开启（{fstats["total"]} 条规则）' if self._filter_enabled() else '已暂停'
         return (
             f'【Muse 微信桥状态】\n'
             f'• Muse 连接：{muse_status}\n'
             f'• 微信通道：{weixin_status}\n'
+            f'• 内容过滤：{filter_label}\n'
             f'• 队列：待转交 {in_pending}｜待回传 {out_pending}｜待会话恢复 {blocked}｜待核对 {unknown}\n'
             f'• 累计：收到 {in_sent} 条｜回传 {out_sent} 条\n'
             f'• 活跃：上次发信 {_format_age(last_in)}｜上次回复 {_format_age(last_muse)}\n'
@@ -196,6 +228,7 @@ class WeixinBridge(Bridge):
                     self.feishu.credentials['user_id'],
                     self.config.max_message_chars,
                     status_provider=self._format_status,
+                    filter_provider=self._format_filter_status,
                     on_command=self._handle_command,
                 )
                 with self.health_lock:

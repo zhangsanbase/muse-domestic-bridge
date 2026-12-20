@@ -208,3 +208,69 @@ def test_weixin_bridge_formats_markdown_and_handles_cleanup_oserror(state, tmp_p
         raise OSError('transient')
     bridge.files.cleanup = boom
     bridge._health()
+
+
+def test_outbound_content_filter_hot_reload_and_regex(tmp_path):
+    from muse_weixin_bridge.content_filter import OutboundContentFilter
+    wl = tmp_path / 'filter_words.txt'
+    f = OutboundContentFilter(wl)
+    assert f.matches('anything') is False
+    assert f.stats() == {'exists': False, 'keywords': 0, 'regexes': 0, 'total': 0, 'invalid': 0}
+
+    wl.write_text('# comment\n\nSensitiveTerm\nre:code_[0-9]+\nre:[invalid\n', encoding='utf-8')
+    assert f.matches('contains sensitiveterm inside') is True
+    assert f.matches('normal text') is False
+    assert f.matches('token CODE_42 found') is True
+    st = f.stats()
+    assert st == {'exists': True, 'keywords': 1, 'regexes': 1, 'total': 2, 'invalid': 1}
+
+    # Hot-reload without explicit reload call when file changes
+    wl.write_text('NewWordOnly\n', encoding='utf-8')
+    assert f.matches('contains sensitiveterm inside') is False
+    assert f.matches('has NewWordOnly here') is True
+
+
+def test_weixin_bridge_filter_replaces_entire_long_message_and_toggle(state, tmp_path):
+    wl = tmp_path / 'filter_words.txt'
+    wl.write_text('BlockedPhrase\n', encoding='utf-8')
+    config = Config(
+        path=tmp_path / 'config.json', app_id='', secrets_file=tmp_path / 'none',
+        data_dir=tmp_path / 'state', outbound_chunk_chars=200,
+        filter_words_file=wl, filter_notice='命中规则，无法显示',
+    )
+    bridge = WeixinBridge(config, state, SimpleNamespace(), SimpleNamespace())
+    long_text = ('正常段落内容。\n\n' * 30) + '包含 BlockedPhrase 的段落\n\n' + ('结尾内容。\n\n' * 20)
+    bridge.receive_muse({
+        'message_id': 'm-filtered', 'seq': 110, 'role': 'assistant', 'completed': True,
+        'text': long_text,
+    })
+    rows = list(state.db.execute("SELECT id, text FROM outbox WHERE id LIKE 'muse:m-filtered:%'"))
+    # Must be replaced as ONE single short notice, never split into chunks.
+    assert len(rows) == 1 and rows[0]['text'] == '命中规则，无法显示'
+
+    # Pause filter via /filter off -> subsequent matching message passes through.
+    state.ingest(
+        {'msgs': [wx_msg(40, item_list=[{'type': 1, 'text_item': {'text': '/filter off'}}])]},
+        'owner', filter_provider=bridge._format_filter_status,
+    )
+    assert bridge._filter_enabled() is False
+    bridge.receive_muse({
+        'message_id': 'm-allowed', 'seq': 111, 'role': 'assistant', 'completed': True,
+        'text': 'Allowed BlockedPhrase when paused',
+    })
+    row = state.db.execute("SELECT text FROM outbox WHERE id='muse:m-allowed:0'").fetchone()
+    assert 'BlockedPhrase' in row['text']
+
+    # Re-enable via /filter on and check /filter reload stays local
+    state.ingest(
+        {'msgs': [
+            wx_msg(41, item_list=[{'type': 1, 'text_item': {'text': '/filter on'}}]),
+            wx_msg(42, item_list=[{'type': 1, 'text_item': {'text': '/filter reload'}}]),
+        ]},
+        'owner', filter_provider=bridge._format_filter_status,
+    )
+    assert bridge._filter_enabled() is True
+    assert state.counts()['inbox'] == {}
+    replies = [r[0] for r in state.db.execute("SELECT text FROM outbox WHERE id LIKE 'filter:%' ORDER BY rowid")]
+    assert len(replies) == 3 and '已暂停' in replies[0] and '已开启' in replies[1] and '已重载' in replies[2]
+

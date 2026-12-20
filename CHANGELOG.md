@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0b3
+
+新增微信出站内容过滤与整条替换保护机制：
+
+- **外置热加载词库过滤（`content_filter.py`）**：默认读取配置目录下的 `filter_words.txt`（可通过 `config.json` 中 `filter_words_file` 指定或设为空禁用），支持 `#` 注释、大小写不敏感关键词及 `re:` 正则（带语法容错），按文件修改时间自动热加载，增删词条无需重启服务。
+- **分段前整条替换**：在 `WeixinBridge.receive_muse()` 排版与分段之前进行整体检测；命中规则时将整条回复替换为单条提示（默认 `命中规则，无法显示`，可通过 `filter_notice` 自定义），同时正常结束「正在输入中…」状态，日志仅记录无敏 `INFO weixin_outbound_filtered`。
+- **新增 `/filter` 本地指令**：支持 `/filter` 查看状态与规则数量、`/filter on` 开启、`/filter off` 暂停（状态持久化至 SQLite）、`/filter reload` 立即重载词库，并同步更新 `/status` 与 `/help` 展示。
+- **离线单测**：补充词库热加载、正则容错、长消息整条替换及 `/filter` 指令回归测试。
+
 ## 0.1.0b2
 
 微信渠道全面性能、稳定性与交互体验优化：
