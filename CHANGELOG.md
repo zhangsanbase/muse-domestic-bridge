@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.0b2
+
+微信渠道全面性能、稳定性与交互体验优化：
+
+### 性能与连接优化
+- **Muse 鉴权缓存**：按 Cookie 哈希缓存 `vm_id`（15 分钟）与 `access_token`（5 分钟），Cookie 变更自动失效、401/403 自动刷新重试，大幅减少高频 HTTP 认证请求。
+- **VM 自动唤醒与渐进退避**：在 `api/session` 返回 `VM unavailable` 或 WebSocket 返回 502/503/504 时使用缓存 `vm_id` 触发 `/api/hatch/vm/wake`，采用可随时取消的渐进退避 `(2s, 4s, 6s, 8s)`。
+- **自适应历史轮询**：实时流 `chat.subscribe` 健康时兜底轮询降频为每 90 秒拉取最近 100 条（启动与断线重连后仍立即执行 500 条全量补漏），显著降低闲置 CPU 占用与上游请求量。
+- **HTTPS 连接复用**：微信 iLink 协议层改用线程局部 `requests.Session` 保持长连接，网络异常自动重置连接池。
+- **SQLite WAL 与磁盘 I/O 优化**：WAL 模式启用 `synchronous=NORMAL`、为队列状态与 `remote_id` 建索引、空轮询不再写入数据库、每 30 分钟自动执行 `PRAGMA wal_checkpoint(TRUNCATE)`；`health.json` 改为状态变化或每 30 秒写入。
+
+### 稳定性修复
+- 补全 `WeixinBridge` 对 `health` 字典的线程锁保护，修复并发读写竞态隐患。
+- 为 `_health()` 的附件缓存清理补充 `OSError` 异常处理，避免瞬时文件异常触发服务退出。
+- 区分微信 `-14`（会话过期需重新登录）与 `-2`（上下文过期等待用户新消息）状态，修复 `health.json` 中 `last_incoming_at` 恒为 `null` 的问题，并启用 `INFO` 级无敏运维日志。
+
+### 微信交互体验升级
+- **对方正在输入中…**：接入腾讯 iLink `getconfig` / `sendtyping`（`typing_ticket` 缓存 4 小时），提交消息到 Muse 期间自动显示输入状态，收到回复或失败自动结束。
+- **Markdown 微信友好排版与智能分段**：新增 `formatting.py`（可通过配置项 `format_markdown` 开关），优化标题、加粗、列表、表格、链接与代码块展示，长消息按段落/句子自然拆分并带 `[1/N]` 分段标号。
+- **语音转文字与完整引用回复**：支持微信语音消息自动提取 `voice_item.text` 转文字；引用回复补全图文混排与引用历史图片/文件消息的场景。
+- **本地指令增强**：升级 `/status` 展示实时连接、队列与活跃时间，新增 `/help` 与 `/wake`（手动唤醒 Muse VM）指令。
+
+### 测试
+- 新增 `tests/weixin/test_weixin_optimizations.py`，覆盖上述全部优化项（微信与公共测试共 100 项全部通过）。
+
 ## 0.1.0b1
 
 - 首个可审阅的单渠道自托管候选版：安装时选择微信、飞书或 QQ。

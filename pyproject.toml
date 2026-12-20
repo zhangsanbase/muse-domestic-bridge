@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "muse-domestic-bridge"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "Single-owner Feishu, Weixin and QQ bridges to an existing Meta Muse main chat"
 readme = "README.md"
 requires-python = ">=3.11"

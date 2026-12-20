@@ -44,6 +44,7 @@ class Config:
     history_limit: int = 500
     max_message_chars: int = 20000
     outbound_chunk_chars: int = 2500
+    format_markdown: bool = True
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -59,6 +60,7 @@ class Config:
                 history_limit=int(raw.get("history_limit", 500)),
                 max_message_chars=int(raw.get("max_message_chars", 20000)),
                 outbound_chunk_chars=int(raw.get("outbound_chunk_chars", 2500)),
+                format_markdown=bool(raw.get("format_markdown", True)),
             )
         except (OSError, ValueError, TypeError, KeyError):
             raise ConfigurationError("configuration_missing_or_invalid") from None
@@ -95,4 +97,3 @@ class Secrets:
         if not isinstance(value, str) or not value:
             raise ConfigurationError("feishu_secret_not_configured")
         return value
-
