@@ -51,6 +51,13 @@ class State:
                                       ("payload", "TEXT NOT NULL DEFAULT '{}'")):
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        outbox_columns = {row[1] for row in self.db.execute("PRAGMA table_info(outbox)")}
+        for name, declaration in (("source", "TEXT"),
+                                  ("replace_key", "TEXT"),
+                                  ("expires_at", "REAL")):
+            if name not in outbox_columns:
+                self.db.execute(f"ALTER TABLE outbox ADD COLUMN {name} {declaration}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_outbox_replace_key ON outbox(replace_key)")
         self.db.commit()
 
     def checkpoint(self) -> tuple[int, int, int]:

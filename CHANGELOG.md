@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.0b4
+
+新增微信通用本机直推口、外部查询指令框架与链接精简排版：
+
+- **通用本机直推口（`notify.py`）**：默认关闭，仅监听回环地址（`127.0.0.1` / `::1` / `localhost`），暴露 `POST /v1/notify`、`POST /v1/notify/<source>` 与 `GET /v1/health`；支持 `secrets.json` 独立 Bearer / `X-Bridge-Token` 鉴权与每分钟限流，兼容常见 Webhook 字段别名，强制经过敏感词过滤与排版分片，仅入 `outbox` 不污染 Muse 主聊天，并原生支持微信长按引用转交 Muse。
+- **`outbox` 覆盖与 TTL 防刷屏**：向后兼容新增 `source`、`replace_key`、`expires_at` 字段；新通知可自动淘汰同 `replace_key` 的未送达旧条目，超期通知在发送前与会话恢复解封前自动过期，避免长时间未交互后弹出过期简报。
+- **实时直推开关（`/notify`）**：支持 `/notify` 查看状态、`/notify on|off` 全局启停（关闭期间静默忽略不积压）、`/notify on|off <来源>` 按来源静音，状态持久化至 SQLite 并同步展示于 `/status` 与 `/help`。
+- **通用外部查询指令框架（`commands.py`）**：可在 `config.json` 的 `commands` 中注册任意自定义斜杠指令（如 `/news`），支持回环 HTTP/HTTPS 接口与本地只读文件两种模式，支持 `items` 列表（中文括号来源 + 可选 `footer`）与 Markdown/纯文本渲染，并支持开启 `allow_ask` 后通过 `/<指令> ask <问题>` 自动拼接上下文转交 Muse。
+- **可选链接精简（`strip_links`）**：`format_for_weixin`、`/v1/notify`（支持配置默认与单次覆盖）及外部指令均支持 `strip_links=true`，将 Markdown 链接 `[标题](URL)` 与列表条目中的原始 URL 精简为纯标题展示。
+- **离线单测**：新增 `tests/weixin/test_notify_and_commands.py`，覆盖直推鉴权、限流、TTL/覆盖淘汰、静音开关、外部指令与 `strip_links` 全链路回归测试。
+
 ## 0.1.0b3
 
 新增微信出站内容过滤与整条替换保护机制：

@@ -1,9 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Separate durable cursor, owner and queues; no sharing with Feishu state."""
 import json
+import re
 import time
 from .state import State
 from .files import filename
+
+_SOURCE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_CMD_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def normalize_source_slug(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    slug = value.strip().lower()
+    if not slug or not _SOURCE_SLUG_RE.fullmatch(slug):
+        return None
+    return slug
 
 
 class WeixinState(State):
@@ -83,13 +96,27 @@ class WeixinState(State):
                 return item.get('ref_msg')
         return None
 
-    def ingest(self, result, user_id, max_chars=20000, *, status_provider=None, filter_provider=None, on_command=None):
+    def ingest(
+        self,
+        result,
+        user_id,
+        max_chars=20000,
+        *,
+        status_provider=None,
+        filter_provider=None,
+        notify_provider=None,
+        help_provider=None,
+        on_command=None,
+        external_commands=None,
+        on_external_command=None,
+    ):
         # Cursor and every accepted message commit together. Replayed pages
         # cannot re-submit a Muse task; context updates also persist atomically.
-        now = time.time()
+        now = self.clock()
         self.last_poll_at = now
         msgs = result.get('msgs') or []
         new_cursor = result.get('get_updates_buf')
+        ext_cmd_set = {str(c).strip().lower() for c in (external_commands or ()) if isinstance(c, str) and c.strip()}
         with self.lock:
             if self.owner() != {'open_id': user_id, 'chat_id': user_id}:
                 raise ValueError('owner_not_initialized')
@@ -97,6 +124,7 @@ class WeixinState(State):
             if not msgs and (not new_cursor or new_cursor == current_cursor):
                 return
         pending_commands: list[tuple[str, str, str]] = []
+        pending_external_commands: list[tuple[str, str, str, str]] = []
         with self.lock, self.db:
             if self.owner() != {'open_id': user_id, 'chat_id': user_id}:
                 raise ValueError('owner_not_initialized')
@@ -118,6 +146,7 @@ class WeixinState(State):
                 if msg.get('context_token'):
                     version = context.get('version', 0) + 1
                     self._put('weixin_context', {'token': msg['context_token'], 'updated': now, 'version': version})
+                    self._expire_outbox_locked(now)
                     self._refresh_blocked_media()
                     self.db.execute("UPDATE outbox SET state='pending',next_attempt=0,error=NULL WHERE state='blocked'")
                 items = (msg.get('item_list') or [])[:100]
@@ -150,13 +179,23 @@ class WeixinState(State):
                             self._queue_text('status:' + key, user_id, reply)
                             continue
                         if cmd == '/help':
-                            self._queue_text('help:' + key, user_id,
-                                '【Muse 微信桥指令】\n'
-                                '• /status — 查看连接与队列状态\n'
-                                '• /filter — 查看或开关出站过滤（/filter on|off|reload）\n'
-                                '• /wake — 立即唤醒 Muse VM\n'
-                                '• /help — 查看此帮助\n'
-                                '支持：文字、引用回复、语音（自动转文字）、图片（单批最多 10 张）、普通文件（≤ 200 MiB）。')
+                            if callable(help_provider):
+                                reply = help_provider()
+                            else:
+                                reply = (
+                                    '【Muse 微信桥指令】\n'
+                                    '• /status — 查看连接与队列状态\n'
+                                    '• /notify — 查看或开关外部直推（/notify on|off [来源]）\n'
+                                    '• /filter — 查看或开关出站过滤（/filter on|off|reload）\n'
+                                    '• /wake — 立即唤醒 Muse VM\n'
+                                    '• /help — 查看此帮助\n'
+                                    '支持：文字、引用回复、语音（自动转文字）、图片（单批最多 10 张）、普通文件（≤ 200 MiB）。'
+                                )
+                            self._queue_text('help:' + key, user_id, reply)
+                            continue
+                        if cmd == '/notify' or cmd.startswith('/notify '):
+                            reply = self._handle_notify_cmd_locked(cmd[7:].strip(), notify_provider)
+                            self._queue_text('notify-cmd:' + key, user_id, reply)
                             continue
                         if cmd == '/filter' or cmd.startswith('/filter '):
                             arg = cmd[7:].strip().lower()
@@ -183,6 +222,16 @@ class WeixinState(State):
                             else:
                                 self._queue_text('wake:' + key, user_id, '正在尝试唤醒 Muse VM。')
                             continue
+                        if cmd.startswith('/') and ext_cmd_set:
+                            parts = cmd[1:].split(None, 1)
+                            cmd_name = parts[0].lower() if parts else ''
+                            if cmd_name in ext_cmd_set and _CMD_NAME_RE.fullmatch(cmd_name):
+                                cmd_args = parts[1].strip() if len(parts) > 1 else ''
+                                if callable(on_external_command):
+                                    pending_external_commands.append((cmd_name, cmd_args, key, user_id))
+                                else:
+                                    self._queue_text('ext:' + key, user_id, f'指令 /{cmd_name} 暂未就绪。')
+                                continue
                         text = raw_text
                         ref = item.get('ref_msg') or msg.get('ref_msg')
                         if ref:
@@ -224,6 +273,132 @@ class WeixinState(State):
                 on_command(cmd_name, key, chat_id)
             except Exception:
                 pass
+        for cmd_name, cmd_args, key, chat_id in pending_external_commands:
+            try:
+                on_external_command(cmd_name, cmd_args, key, chat_id)
+            except Exception:
+                pass
+
+    def notify_enabled(self) -> bool:
+        return bool(self.get('notify_enabled', True))
+
+    def muted_sources(self) -> list[str]:
+        raw = self.get('notify_muted_sources', [])
+        if not isinstance(raw, list):
+            return []
+        return sorted({s for s in (normalize_source_slug(x) for x in raw) if s})
+
+    def is_source_muted(self, source: str) -> bool:
+        slug = normalize_source_slug(source)
+        return bool(slug and slug in self.muted_sources())
+
+    def _handle_notify_cmd_locked(self, raw_arg: str, notify_provider) -> str:
+        tokens = raw_arg.split()
+        action = tokens[0].lower() if tokens else 'status'
+        target = tokens[1] if len(tokens) > 1 else None
+        if len(tokens) > 2:
+            return '用法：/notify 查看状态；/notify on|off 开关全部直推；/notify on|off <来源> 开关单个来源。'
+        if action in ('', 'status'):
+            if callable(notify_provider):
+                return notify_provider('status', None)
+            enabled = self.notify_enabled()
+            muted = self.muted_sources()
+            extra = f'（已静音来源：{", ".join(muted)}）' if muted else ''
+            return f'外部直推：{"已开启" if enabled else "已暂停"}{extra}。'
+        if action in ('on', 'off', 'mute', 'unmute'):
+            turn_on = action in ('on', 'unmute')
+            if target is None:
+                if action in ('mute', 'unmute'):
+                    return '请指定来源名称，例如：/notify mute trendradar 或 /notify off 关闭全部。'
+                self._put('notify_enabled', turn_on)
+                if callable(notify_provider):
+                    return notify_provider('on' if turn_on else 'off', None)
+                return '外部直推已开启。' if turn_on else '外部直推已暂停（关闭期间的新推送将直接忽略，不积压）。'
+            slug = normalize_source_slug(target)
+            if not slug:
+                return '来源名仅支持字母、数字、下划线和短横线（1-32 字符）。'
+            muted = set(self.muted_sources())
+            if turn_on:
+                muted.discard(slug)
+            else:
+                muted.add(slug)
+            self._put('notify_muted_sources', sorted(muted))
+            if callable(notify_provider):
+                return notify_provider('unmute' if turn_on else 'mute', slug)
+            return f'来源 {slug} 直推已恢复。' if turn_on else f'来源 {slug} 直推已静音。'
+        return '用法：/notify 查看状态；/notify on|off 开关全部直推；/notify on|off <来源> 开关单个来源。'
+
+    def _expire_outbox_locked(self, now: float) -> int:
+        cursor = self.db.execute(
+            "UPDATE outbox SET state='expired',error='ttl_expired' "
+            "WHERE state IN ('pending','blocked') AND expires_at IS NOT NULL AND expires_at<=?",
+            (now,),
+        )
+        return cursor.rowcount
+
+    def enqueue_notification(
+        self,
+        key: str,
+        chunks: list[str],
+        *,
+        source: str = 'external',
+        replace_key: str | None = None,
+        expires_at: float | None = None,
+        dedup_key: str | None = None,
+    ) -> dict:
+        if not chunks:
+            return {'status': 'empty', 'id': key, 'chunks': 0, 'replaced': 0, 'expires_at': expires_at}
+        norm_source = normalize_source_slug(source) or 'external'
+        base_id = 'notify:' + (dedup_key if dedup_key else key)
+        with self.lock, self.db:
+            owner = self.owner()
+            if not owner:
+                return {'status': 'owner_not_bound', 'id': key, 'chunks': 0, 'replaced': 0, 'expires_at': expires_at}
+            if dedup_key:
+                existing = self.db.execute("SELECT 1 FROM outbox WHERE id=?", (f"{base_id}:0",)).fetchone()
+                if existing:
+                    return {'status': 'duplicate', 'id': dedup_key, 'chunks': 0, 'replaced': 0, 'expires_at': expires_at}
+            now = self.clock()
+            self._expire_outbox_locked(now)
+            replaced = 0
+            if replace_key:
+                replaced = self.db.execute(
+                    "UPDATE outbox SET state='expired',error='superseded' "
+                    "WHERE replace_key=? AND state IN ('pending','blocked')",
+                    (replace_key,),
+                ).rowcount
+            inserted = 0
+            for idx, text in enumerate(chunks):
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO outbox(id,chat_id,text,created,source,replace_key,expires_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (f"{base_id}:{idx}", owner['chat_id'], text, now, norm_source, replace_key, expires_at),
+                )
+                inserted += cur.rowcount
+            return {
+                'status': 'queued',
+                'id': dedup_key or key,
+                'chunks': inserted,
+                'replaced': replaced,
+                'expires_at': expires_at,
+            }
+
+    def enqueue_incoming_text(self, key: str, chat_id: str, text: str) -> None:
+        with self.lock, self.db:
+            self._insert_incoming(key, chat_id, text, 'text', {})
+
+    def queue_text_chunks(self, prefix: str, chat: str, chunks: list[str], *, source: str | None = None) -> int:
+        now = self.clock()
+        norm_source = normalize_source_slug(source) if source else None
+        inserted = 0
+        with self.lock, self.db:
+            for idx, text in enumerate(chunks):
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO outbox(id,chat_id,text,created,source) VALUES (?,?,?,?,?)",
+                    (f"{prefix}:{idx}", chat, text, now, norm_source),
+                )
+                inserted += cur.rowcount
+        return inserted
 
     def _insert_incoming(self, key, user, text, kind, payload):
         import uuid
@@ -233,8 +408,10 @@ class WeixinState(State):
 
     def claim_outgoing(self):
         with self.lock, self.db:
+            now = self.clock()
+            self._expire_outbox_locked(now)
             row = self.db.execute("SELECT * FROM outbox WHERE state='pending' AND next_attempt<=? ORDER BY rowid LIMIT 1",
-                (self.clock(),)).fetchone()
+                (now,)).fetchone()
             if not row:
                 return None
             self.db.execute("UPDATE outbox SET state='preparing',attempts=attempts+1 WHERE id=?", (row['id'],))

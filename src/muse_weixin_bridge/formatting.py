@@ -25,10 +25,11 @@ def _clean_table_line(line: str) -> str:
     return line
 
 
-def format_for_weixin(text: str) -> str:
+def format_for_weixin(text: str, *, strip_links: bool = False) -> str:
     """Convert common Markdown syntax into clean plain text readable in WeChat.
 
-    Preserves code blocks and URLs verbatim; never drops substantive content.
+    Preserves code blocks and URLs verbatim by default; when strip_links=True,
+    Markdown links [label](url) render as plain label text without raw URLs.
     """
     if not isinstance(text, str) or not text:
         return text
@@ -60,7 +61,7 @@ def format_for_weixin(text: str) -> str:
     text = "\n".join(_clean_table_line(line) for line in text.splitlines())
     text = _HEADING_RE.sub(r"【\1】", text)
     text = _HR_RE.sub("────────", text)
-    text = _LINK_RE.sub(r"\1 (\2)", text)
+    text = _LINK_RE.sub(r"\1" if strip_links else r"\1 (\2)", text)
     text = _BOLD_STAR_RE.sub(r"\1", text)
     text = _BOLD_UNDER_RE.sub(r"\1", text)
     text = _STRIKE_RE.sub(r"\1", text)

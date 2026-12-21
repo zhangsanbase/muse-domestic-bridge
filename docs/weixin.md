@@ -33,4 +33,63 @@ sudo systemctl enable --now muse-bridge.service
 
 微信上下文和发送额度由腾讯控制；长期未交互后的主动提醒可能被拒绝。显式拒绝的任务保留为 `blocked`，收到本人新消息后可恢复；发送结果不明的 `unknown` 任务不会自动重放。不要靠删除 SQLite 重置问题。
 
+## 通用本机直推口（`/v1/notify`）与开关
+
+微信桥内置一个默认关闭的**本机回环直推口**（仅允许绑定 `127.0.0.1` / `::1` / `localhost`），可承接 TrendRadar 精选简报、服务器告警等外部低频通知：
+
+- 在 `secrets.json` 添加随机 `notify_token`（文件权限保持 `0600`）。
+- 在 `config.json` 启用 `notify`：
+
+```json
+"notify": {
+  "enabled": true,
+  "host": "127.0.0.1",
+  "port": 8788,
+  "token_secret": "notify_token",
+  "default_ttl_seconds": 21600,
+  "max_per_minute": 10,
+  "strip_links": false
+}
+```
+
+- 外部服务向 `POST http://127.0.0.1:8788/v1/notify` 或 `POST http://127.0.0.1:8788/v1/notify/<source>` 发送 JSON（请求头带 `Authorization: Bearer <TOKEN>` 或 `X-Bridge-Token: <TOKEN>`）：
+
+```json
+{
+  "title": "今日热点简报",
+  "text": "## AI\n- 重点新闻...",
+  "source": "trendradar",
+  "replace_key": "trendradar:daily",
+  "ttl_seconds": 21600
+}
+```
+
+- 兼容 `content` / `markdown` / `message` / `body` 等常见 Webhook 字段名；支持 `strip_links`（可在 `notify` 配置设为默认值或按单次请求覆盖，开启后将 `[标题](链接)` 精简为纯标题文本，更适合微信内新闻简报阅读）。所有直推强制走现有敏感词过滤与 Markdown 排版分片，仅入 `outbox` 不进 Muse 主聊天；若在微信中**长按引用**该推送回复，桥接会自动带原文转交 Muse。
+- `replace_key` 会自动淘汰同一键尚未送达的旧通知，`ttl_seconds` 会自动丢弃超过有效期的 `pending`/`blocked` 通知，避免长时间未交互后弹出过期新闻刷屏。
+- 微信内可随时控制直推开关：`/notify`（查状态）、`/notify off`（暂停全部）、`/notify on`（恢复全部）、`/notify off trendradar`（仅静音单个来源）、`/notify on trendradar`（恢复单个来源）。
+
+## 通用外部查询指令（`commands`）
+
+可在 `config.json` 的 `commands` 中注册任意自定义斜杠指令（如 `/news`），支持本机 HTTP（或 HTTPS）接口以及只读本地文件两种模式，无需修改桥接代码：
+
+```json
+"commands": {
+  "news": {
+    "kind": "http",
+    "url": "http://127.0.0.1:8790/api/news",
+    "method": "GET",
+    "query_param": "q",
+    "token_secret": "news_api_token",
+    "timeout_seconds": 15,
+    "description": "查询最新热点简报（/news 或 /news 关键词）",
+    "allow_ask": true,
+    "strip_links": false
+  }
+}
+```
+
+- 发 `/news` 或 `/news AI`：直接查询并返回结果到微信（不进 Muse），同样经过敏感词过滤和排版，且支持长按引用转交 Muse。
+- 发 `/news ask <问题>` 或 `/news ask <关键词> | <问题>`（开启 `allow_ask` 时）：先拉取对应参考内容，再自动拼接为上下文转交 Muse 回答。
+- 同一套只读新闻 HTTP 服务也可经 HTTPS 反代 + Bearer Token 供 Muse 按需查询，实现微信直推、微信按需查、Muse 按需查三端复用同一数据源。
+
 参考：[腾讯上游协议说明](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md)。

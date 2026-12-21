@@ -9,11 +9,13 @@ import time
 import uuid
 
 from .bridge import Bridge
-from .config import write_private_json
+from .commands import CommandError, execute_external_command
+from .config import ConfigurationError, Secrets, write_private_json
 from .content_filter import DEFAULT_FILTER_NOTICE, OutboundContentFilter
 from .files import FileError, MAX_FILE_BYTES
 from .formatting import format_for_weixin, split_weixin_text
 from .muse import AuthExpired, MuseError
+from .notify import LocalNotifyServer
 from .transport import ChannelError
 
 LOG = logging.getLogger(__name__)
@@ -46,10 +48,123 @@ class WeixinBridge(Bridge):
         self._typing_wake = threading.Event()
         self._wake_lock = threading.Lock()
         self._wake_in_flight = False
+        self._ext_cmd_sem = threading.Semaphore(4)
+        self.secrets = Secrets(config.secrets_file)
+        self.notify_server: LocalNotifyServer | None = None
         self.content_filter = OutboundContentFilter(
             getattr(config, 'filter_words_file', None),
             getattr(config, 'filter_notice', DEFAULT_FILTER_NOTICE),
         )
+
+    def _read_notify_token(self) -> str | None:
+        notify_cfg = getattr(self.config, 'notify', None)
+        secret_key = notify_cfg.token_secret if notify_cfg is not None else 'notify_token'
+        try:
+            return self.secrets.notify_token(secret_key)
+        except ConfigurationError:
+            return None
+
+    def _notify_health_snapshot(self) -> dict:
+        return {
+            'owner_bound': bool(self.state.owner()),
+            'notify_enabled': self.state.notify_enabled(),
+            'muted_sources': self.state.muted_sources(),
+            'queues': self.state.counts(),
+        }
+
+    def submit_notification(self, payload: dict) -> dict:
+        source = payload.get('source') or 'external'
+        if not self.state.notify_enabled():
+            LOG.info('weixin_notify_muted source=%s reason=global', source)
+            return {'status': 'muted', 'reason': 'global_muted', 'source': source, 'chunks': 0}
+        if self.state.is_source_muted(source):
+            LOG.info('weixin_notify_muted source=%s reason=source', source)
+            return {'status': 'muted', 'reason': 'source_muted', 'source': source, 'chunks': 0}
+
+        text = payload['text']
+        filtered = False
+        if self._filter_enabled() and self.content_filter.matches(text):
+            LOG.info('weixin_notify_filtered source=%s', source)
+            chunks = [self.content_filter.notice]
+            filtered = True
+        else:
+            use_fmt = payload.get('format_markdown', getattr(self.config, 'format_markdown', True))
+            strip_links = bool(payload.get('strip_links', False))
+            formatted = format_for_weixin(text, strip_links=strip_links) if use_fmt else text
+            chunks = split_weixin_text(formatted, self.config.outbound_chunk_chars)
+
+        ttl_seconds = payload.get('ttl_seconds')
+        expires_at = (self.state.clock() + float(ttl_seconds)) if ttl_seconds else None
+        result = self.state.enqueue_notification(
+            uuid.uuid4().hex,
+            chunks,
+            source=source,
+            replace_key=payload.get('replace_key'),
+            expires_at=expires_at,
+            dedup_key=payload.get('dedup_key'),
+        )
+        result['source'] = source
+        result['filtered'] = filtered
+        LOG.info(
+            'weixin_notify_result source=%s status=%s chunks=%d replaced=%d filtered=%s',
+            source,
+            result.get('status'),
+            result.get('chunks', 0),
+            result.get('replaced', 0),
+            filtered,
+        )
+        return result
+
+    def _format_notify_status(self, action: str = 'status', target: str | None = None) -> str:
+        notify_cfg = getattr(self.config, 'notify', None)
+        if notify_cfg is not None and notify_cfg.enabled:
+            if self.notify_server is not None:
+                host, port = self.notify_server.address
+                gateway_label = f'已监听 {host}:{port}'
+            else:
+                gateway_label = f'已配置 {notify_cfg.host}:{notify_cfg.port}'
+        else:
+            gateway_label = '未启用（需在 config.json 开启 notify.enabled）'
+        enabled = self.state.notify_enabled()
+        muted = self.state.muted_sources()
+        muted_label = '、'.join(muted) if muted else '无'
+        if action == 'on':
+            header = '【外部直推（已开启）】'
+        elif action == 'off':
+            header = '【外部直推（已暂停）】'
+        elif action == 'mute' and target:
+            header = f'【外部直推（已静音：{target}）】'
+        elif action == 'unmute' and target:
+            header = f'【外部直推（已恢复：{target}）】'
+        else:
+            header = '【外部直推】'
+        return (
+            f'{header}\n'
+            f'• 推送口：{gateway_label}\n'
+            f'• 总开关：{"已开启" if enabled else "已暂停（关闭期间新推送直接忽略，不积压）"}\n'
+            f'• 已静音来源：{muted_label}\n'
+            f'• 指令：/notify on｜/notify off｜/notify off <来源>｜/notify on <来源>'
+        )
+
+    def _format_help(self) -> str:
+        lines = [
+            '【Muse 微信桥指令】',
+            '• /status — 查看连接与队列状态',
+            '• /notify — 查看或开关外部直推（/notify on|off [来源]）',
+            '• /filter — 查看或开关出站过滤（/filter on|off|reload）',
+            '• /wake — 立即唤醒 Muse VM',
+            '• /help — 查看此帮助',
+        ]
+        commands = getattr(self.config, 'commands', None) or {}
+        if commands:
+            lines.append('【外部查询指令】')
+            for name in sorted(commands):
+                cmd_cfg = commands[name]
+                desc = cmd_cfg.description or '查询外部服务内容'
+                ask_hint = f'（支持 /{name} ask <问题> 转交 Muse）' if cmd_cfg.allow_ask else ''
+                lines.append(f'• /{name} — {desc}{ask_hint}')
+        lines.append('支持：文字、引用回复、语音（自动转文字）、图片（单批最多 10 张）、普通文件（≤ 200 MiB）。')
+        return '\n'.join(lines)
 
     def _filter_enabled(self) -> bool:
         return bool(self.state.get('filter_enabled', True))
@@ -173,11 +288,19 @@ class WeixinBridge(Bridge):
         last_in = self.state.get('last_weixin_incoming_at')
         fstats = self.content_filter.stats()
         filter_label = f'已开启（{fstats["total"]} 条规则）' if self._filter_enabled() else '已暂停'
+        notify_cfg = getattr(self.config, 'notify', None)
+        notify_line = ''
+        if (notify_cfg is not None and notify_cfg.enabled) or not self.state.notify_enabled() or self.state.muted_sources():
+            n_state = '已开启' if self.state.notify_enabled() else '已暂停'
+            muted = self.state.muted_sources()
+            muted_extra = f'（已静音：{", ".join(muted)}）' if muted else ''
+            notify_line = f'• 外部直推：{n_state}{muted_extra}\n'
         return (
             f'【Muse 微信桥状态】\n'
             f'• Muse 连接：{muse_status}\n'
             f'• 微信通道：{weixin_status}\n'
             f'• 内容过滤：{filter_label}\n'
+            f'{notify_line}'
             f'• 队列：待转交 {in_pending}｜待回传 {out_pending}｜待会话恢复 {blocked}｜待核对 {unknown}\n'
             f'• 累计：收到 {in_sent} 条｜回传 {out_sent} 条\n'
             f'• 活跃：上次发信 {_format_age(last_in)}｜上次回复 {_format_age(last_muse)}\n'
@@ -210,6 +333,79 @@ class WeixinBridge(Bridge):
 
         threading.Thread(target=_do_wake, name='muse-wake', daemon=True).start()
 
+    def _format_command_error(self, cmd_name: str, code: str) -> str:
+        if code == 'timeout':
+            return f'指令 /{cmd_name} 请求超时，请稍后重试。'
+        if code == 'source_not_found':
+            return f'指令 /{cmd_name} 对应的数据源暂不可用。'
+        if code == 'command_token_missing':
+            return f'指令 /{cmd_name} 缺少访问凭据配置，请检查 secrets.json。'
+        if code == 'response_too_large':
+            return f'指令 /{cmd_name} 返回内容超过大小限制。'
+        return f'指令 /{cmd_name} 执行失败（{code}），请稍后重试。'
+
+    def _handle_external_command(self, cmd_name: str, args: str, key: str, chat_id: str) -> None:
+        commands = getattr(self.config, 'commands', None) or {}
+        cmd_cfg = commands.get(cmd_name)
+        if cmd_cfg is None:
+            return
+        if not self._ext_cmd_sem.acquire(blocking=False):
+            self.state.queue_text('ext-busy:' + key, chat_id, f'指令 /{cmd_name} 当前并发较忙，请稍后再试。')
+            return
+
+        def _run():
+            try:
+                stripped = args.strip()
+                is_ask = cmd_cfg.allow_ask and (
+                    stripped.lower() == 'ask' or stripped.lower().startswith('ask ')
+                )
+                if is_ask:
+                    ask_body = stripped[3:].strip()
+                    if not ask_body:
+                        self.state.queue_text(
+                            'ext-help:' + key,
+                            chat_id,
+                            f'用法：/{cmd_name} ask <问题> 或 /{cmd_name} ask <关键词> | <问题>',
+                        )
+                        return
+                    query_arg = ''
+                    question = ask_body
+                    for sep in ('|', '｜'):
+                        if sep in ask_body:
+                            left, right = ask_body.split(sep, 1)
+                            if left.strip() and right.strip():
+                                query_arg, question = left.strip(), right.strip()
+                            break
+                    context_text = execute_external_command(cmd_cfg, query_arg, secrets=self.secrets)
+                    header = f'[外部参考 /{cmd_name}]\n'
+                    footer = f'\n\n[我的问题]\n{question}'
+                    budget = max(200, self.config.max_message_chars - len(header) - len(footer) - 20)
+                    if len(context_text) > budget:
+                        context_text = context_text[:budget].rstrip() + '\n…（已截断）'
+                    combined = header + context_text + footer
+                    self.state.enqueue_incoming_text('ask:' + key, chat_id, combined)
+                    return
+
+                text = execute_external_command(cmd_cfg, stripped, secrets=self.secrets)
+                if self._filter_enabled() and self.content_filter.matches(text):
+                    LOG.info('weixin_command_filtered command=%s', cmd_name)
+                    chunks = [self.content_filter.notice]
+                else:
+                    use_fmt = cmd_cfg.format_markdown and getattr(self.config, 'format_markdown', True)
+                    formatted = format_for_weixin(text, strip_links=cmd_cfg.strip_links) if use_fmt else text
+                    chunks = split_weixin_text(formatted, self.config.outbound_chunk_chars)
+                self.state.queue_text_chunks('ext:' + key, chat_id, chunks, source=cmd_name)
+            except CommandError as error:
+                LOG.warning('weixin_command_failed command=%s code=%s', cmd_name, error.code)
+                self.state.queue_text('ext-err:' + key, chat_id, self._format_command_error(cmd_name, error.code))
+            except Exception:
+                LOG.warning('weixin_command_failed command=%s code=unexpected', cmd_name)
+                self.state.queue_text('ext-err:' + key, chat_id, f'指令 /{cmd_name} 执行异常，请稍后重试。')
+            finally:
+                self._ext_cmd_sem.release()
+
+        threading.Thread(target=_run, name=f'ext-cmd-{cmd_name}', daemon=True).start()
+
     def _poll(self):
         try:
             self.feishu.api('msg/notifystart', {})
@@ -223,13 +419,18 @@ class WeixinBridge(Bridge):
                 self.health['weixin_poll_activity'] = time.time()
             try:
                 result = self.feishu.get_updates(self.state.get('weixin_cursor', ''))
+                commands = getattr(self.config, 'commands', None) or {}
                 self.state.ingest(
                     result,
                     self.feishu.credentials['user_id'],
                     self.config.max_message_chars,
                     status_provider=self._format_status,
                     filter_provider=self._format_filter_status,
+                    notify_provider=self._format_notify_status,
+                    help_provider=self._format_help,
                     on_command=self._handle_command,
+                    external_commands=commands.keys(),
+                    on_external_command=self._handle_external_command,
                 )
                 with self.health_lock:
                     self.health['weixin'] = 'polling'
@@ -382,8 +583,23 @@ class WeixinBridge(Bridge):
             thread = threading.Thread(target=target, name=name, daemon=True)
             self.threads.append(thread)
             thread.start()
+        notify_cfg = getattr(self.config, 'notify', None)
+        if notify_cfg is not None and notify_cfg.enabled:
+            self.notify_server = LocalNotifyServer(
+                notify_cfg,
+                token_provider=self._read_notify_token,
+                submitter=self.submit_notification,
+                health_provider=self._notify_health_snapshot,
+                max_chars=self.config.max_message_chars,
+                default_format_markdown=getattr(self.config, 'format_markdown', True),
+                default_strip_links=notify_cfg.strip_links,
+            )
+            self.threads.append(self.notify_server.start_thread())
         LOG.info('weixin_bridge_started')
 
     def stop(self):
         self._typing_wake.set()
+        if self.notify_server is not None:
+            self.notify_server.shutdown()
+            self.notify_server = None
         super().stop()

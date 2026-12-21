@@ -6,5 +6,15 @@
   "history_limit": 500,
   "max_message_chars": 20000,
   "outbound_chunk_chars": 2000,
-  "weixin_credentials_file": "/etc/muse-domestic-bridge/weixin.json"
+  "weixin_credentials_file": "/etc/muse-domestic-bridge/weixin.json",
+  "notify": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8788,
+    "token_secret": "notify_token",
+    "default_ttl_seconds": 21600,
+    "max_per_minute": 10,
+    "strip_links": false
+  },
+  "commands": {}
 }
