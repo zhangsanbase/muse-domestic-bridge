@@ -8,7 +8,7 @@ usage() {
     cat <<'USAGE'
 Usage: sudo bash deploy/install.sh --channel weixin|feishu|qq [--check]
 
-Ubuntu 24.04, Python >= 3.11, running systemd required.
+Ubuntu 24.04 or Debian 12/13, Python >= 3.11, running systemd required.
 Install python3-venv first if needed. No apt, firewall, login or bot runtime
 installation is performed. Only the selected channel's Python dependencies
 are installed. --check validates prerequisites without changing the host.
@@ -36,7 +36,10 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 [[ -r /etc/os-release ]] || fail 'Missing /etc/os-release'
 # shellcheck disable=SC1091
 source /etc/os-release
-[[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || fail 'Installer supports Ubuntu 24.04'
+case "${ID:-}:${VERSION_ID:-}" in
+    ubuntu:24.04|debian:12|debian:13) ;;
+    *) fail 'Installer supports Ubuntu 24.04 or Debian 12/13' ;;
+esac
 [[ -d /run/systemd/system ]] || fail 'A running systemd host is required'
 for command in python3 systemctl getent useradd groupadd runuser install mktemp tar ln mv chown chmod; do
     command -v "$command" >/dev/null || fail "Missing prerequisite: $command"
