@@ -3,11 +3,13 @@
 import json
 import re
 import time
+from .approvals import approval_replace_key, is_approval_expired, resolve_option
 from .state import State
 from .files import filename
 
 _SOURCE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CMD_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_APPROVAL_HEADER_RE = re.compile(r"【Muse 待审批(?:（已更新）)?\s*#(\d+)(?:\s*·[^】]*)?】")
 
 
 def normalize_source_slug(value: str | None) -> str | None:
@@ -96,6 +98,39 @@ class WeixinState(State):
                 return item.get('ref_msg')
         return None
 
+    def _quoted_approval_code(self, ref) -> str | None:
+        if not isinstance(ref, dict):
+            return None
+        mi = ref.get("message_item")
+        if isinstance(mi, list):
+            mi = next((x for x in mi if isinstance(x, dict)), {}) or {}
+        if not isinstance(mi, dict):
+            mi = {}
+        ref_id = str(mi.get("msg_id") or ref.get("msg_id") or "")
+        if ref_id:
+            row = self.db.execute(
+                "SELECT text, source, replace_key FROM outbox WHERE remote_id=? ORDER BY rowid DESC LIMIT 1",
+                (ref_id,),
+            ).fetchone()
+            if row and row['source'] == 'muse-approval':
+                rkey = row['replace_key']
+                if isinstance(rkey, str) and rkey.startswith('approval:'):
+                    for code, arow in self.active_approvals():
+                        if approval_replace_key(arow['id']) == rkey:
+                            return code
+                    return None
+                if row['text']:
+                    match = _APPROVAL_HEADER_RE.search(str(row['text']))
+                    if match:
+                        return match.group(1)
+        raw = (
+            (mi.get("text_item") or {}).get("text")
+            or ref.get("title")
+            or ""
+        )
+        match = _APPROVAL_HEADER_RE.search(str(raw))
+        return match.group(1) if match else None
+
     def ingest(
         self,
         result,
@@ -107,6 +142,7 @@ class WeixinState(State):
         notify_provider=None,
         help_provider=None,
         on_command=None,
+        on_approval_command=None,
         external_commands=None,
         on_external_command=None,
     ):
@@ -124,6 +160,7 @@ class WeixinState(State):
             if not msgs and (not new_cursor or new_cursor == current_cursor):
                 return
         pending_commands: list[tuple[str, str, str]] = []
+        pending_approval_commands: list[tuple[str, str, str]] = []
         pending_external_commands: list[tuple[str, str, str, str]] = []
         with self.lock, self.db:
             if self.owner() != {'open_id': user_id, 'chat_id': user_id}:
@@ -222,6 +259,16 @@ class WeixinState(State):
                             else:
                                 self._queue_text('wake:' + key, user_id, '正在尝试唤醒 Muse VM。')
                             continue
+                        if (cmd in ('/approve', '/approvals')
+                                or cmd.startswith('/approve ')
+                                or cmd.startswith('/approvals ')):
+                            parts = cmd.split(None, 1)
+                            cmd_args = parts[1].strip() if len(parts) > 1 else ''
+                            if callable(on_approval_command):
+                                pending_approval_commands.append((cmd_args, key, user_id))
+                            else:
+                                self._queue_text('approve:' + key, user_id, '当前未启用 Muse 审批功能。')
+                            continue
                         if cmd.startswith('/') and ext_cmd_set:
                             parts = cmd[1:].split(None, 1)
                             cmd_name = parts[0].lower() if parts else ''
@@ -234,6 +281,20 @@ class WeixinState(State):
                                 continue
                         text = raw_text
                         ref = item.get('ref_msg') or msg.get('ref_msg')
+                        if callable(on_approval_command):
+                            quoted_code = self._quoted_approval_code(ref)
+                            if quoted_code is not None:
+                                _qcode, qrow, qerr = self.find_approval(quoted_code)
+                                if not qerr and qrow is not None and resolve_option(qrow.get('options') or [], cmd) is not None:
+                                    pending_approval_commands.append((f'#{quoted_code} {cmd}', key, user_id))
+                                    continue
+                            elif not ref and cmd.isdecimal():
+                                active = self.active_approvals()
+                                if active:
+                                    max_opts = max((len(arow.get('options') or ()) for _, arow in active), default=0)
+                                    if 1 <= int(cmd) <= max_opts:
+                                        pending_approval_commands.append((cmd, key, user_id))
+                                        continue
                         if ref:
                             text = self._ref_prefix(ref) + text
                         if len(text) > max_chars:
@@ -271,6 +332,11 @@ class WeixinState(State):
         for cmd_name, key, chat_id in pending_commands:
             try:
                 on_command(cmd_name, key, chat_id)
+            except Exception:
+                pass
+        for cmd_args, key, chat_id in pending_approval_commands:
+            try:
+                on_approval_command(cmd_args, key, chat_id)
             except Exception:
                 pass
         for cmd_name, cmd_args, key, chat_id in pending_external_commands:
@@ -335,6 +401,154 @@ class WeixinState(State):
             (now,),
         )
         return cursor.rowcount
+
+    def _expire_replace_key_locked(self, replace_key: str, reason: str = 'approval_resolved') -> int:
+        cursor = self.db.execute(
+            "UPDATE outbox SET state='expired',error=? "
+            "WHERE replace_key=? AND state IN ('pending','blocked')",
+            (reason, replace_key),
+        )
+        return cursor.rowcount
+
+    def _approvals_store_locked(self) -> dict:
+        raw = self.get('muse_approvals')
+        if not isinstance(raw, dict):
+            return {'next_code': 1, 'active': {}, 'notified': {}}
+        next_code = raw.get('next_code')
+        if not isinstance(next_code, int) or isinstance(next_code, bool) or next_code < 1:
+            next_code = 1
+        active = raw.get('active') if isinstance(raw.get('active'), dict) else {}
+        notified = raw.get('notified') if isinstance(raw.get('notified'), dict) else {}
+        return {'next_code': next_code, 'active': dict(active), 'notified': dict(notified)}
+
+    def sync_approvals(self, rows: list[dict]) -> tuple[list[tuple[str, dict, bool]], list[str]]:
+        """Reconcile fresh sentinel approvals with durable state.
+
+        Returns (to_notify, resolved_ids), where each item in to_notify is
+        (short_code, row, is_revision_update).
+        """
+        with self.lock, self.db:
+            now = self.clock()
+            now_ms = int(now * 1000)
+            store = self._approvals_store_locked()
+            prev_active = store['active']
+            notified = store['notified']
+            next_code = store['next_code']
+
+            new_active: dict[str, dict] = {}
+            used_codes: set[str] = {
+                str(entry['code'])
+                for entry in prev_active.values()
+                if isinstance(entry, dict) and entry.get('code')
+            }
+            to_notify: list[tuple[str, dict, bool]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                aid = row.get('id')
+                if not isinstance(aid, str) or not aid or is_approval_expired(row, now_ms):
+                    continue
+                rev = row.get('revision')
+                prior_active = prev_active.get(aid) if isinstance(prev_active.get(aid), dict) else None
+                prior_note = notified.get(aid) if isinstance(notified.get(aid), dict) else None
+                code = (prior_active or {}).get('code')
+                if not isinstance(code, str) or not code:
+                    while str(next_code) in used_codes:
+                        next_code += 1
+                    code = str(next_code)
+                    next_code += 1
+                used_codes.add(code)
+                if prior_note is None:
+                    to_notify.append((code, row, False))
+                elif prior_note.get('revision') != rev:
+                    to_notify.append((code, row, True))
+                new_active[aid] = {'code': code, 'revision': rev, 'row': row}
+                notified[aid] = {'code': code, 'revision': rev, 'seen_at': now}
+
+            resolved_ids = [aid for aid in prev_active if aid not in new_active]
+            for aid in resolved_ids:
+                self._expire_replace_key_locked(approval_replace_key(aid), 'approval_resolved')
+
+            # Reset short #code sequence back to 1 once no approvals are waiting.
+            if not new_active:
+                next_code = 1
+
+            # Keep notified history bounded while preserving all currently active ids.
+            cutoff = now - 7 * 86400
+            stale = [
+                (aid, float(entry.get('seen_at') or 0))
+                for aid, entry in notified.items()
+                if aid not in new_active and isinstance(entry, dict)
+            ]
+            for aid, seen_at in stale:
+                if seen_at < cutoff:
+                    notified.pop(aid, None)
+            if len(notified) > 256:
+                removable = sorted(
+                    (
+                        (float(entry.get('seen_at') or 0), aid)
+                        for aid, entry in notified.items()
+                        if aid not in new_active and isinstance(entry, dict)
+                    ),
+                )
+                for _, aid in removable[: max(0, len(notified) - 256)]:
+                    notified.pop(aid, None)
+
+            self._put('muse_approvals', {'next_code': next_code, 'active': new_active, 'notified': notified})
+            return to_notify, resolved_ids
+
+    def active_approvals(self) -> list[tuple[str, dict]]:
+        with self.lock:
+            now_ms = int(self.clock() * 1000)
+            store = self._approvals_store_locked()
+            items: list[tuple[str, dict]] = []
+            for entry in store['active'].values():
+                if not isinstance(entry, dict):
+                    continue
+                code = entry.get('code')
+                row = entry.get('row')
+                if isinstance(code, str) and code and isinstance(row, dict) and not is_approval_expired(row, now_ms):
+                    items.append((code, row))
+            items.sort(key=lambda pair: (int(pair[0]) if pair[0].isdecimal() else 10**9, pair[0]))
+            return items
+
+    def find_approval(self, target: str | None) -> tuple[str | None, dict | None, str | None]:
+        items = self.active_approvals()
+        if target is None:
+            if not items:
+                return (None, None, 'empty')
+            if len(items) == 1:
+                return (items[0][0], items[0][1], None)
+            return (None, None, 'ambiguous')
+        clean = target.strip().lstrip('#')
+        if not clean:
+            return (None, None, 'not_found')
+        for code, row in items:
+            if code == clean:
+                return (code, row, None)
+        for code, row in items:
+            if row.get('id') == clean:
+                return (code, row, None)
+        if len(clean) >= 4:
+            low = clean.lower()
+            matched = [(code, row) for code, row in items if str(row.get('id', '')).lower().startswith(low)]
+            if len(matched) == 1:
+                return (matched[0][0], matched[0][1], None)
+            if len(matched) > 1:
+                return (None, None, 'ambiguous')
+        return (None, None, 'not_found')
+
+    def mark_approval_resolved(self, approval_id: str) -> None:
+        if not isinstance(approval_id, str) or not approval_id:
+            return
+        with self.lock, self.db:
+            store = self._approvals_store_locked()
+            if approval_id in store['active']:
+                store['active'].pop(approval_id, None)
+                if not store['active']:
+                    store['next_code'] = 1
+                self._put('muse_approvals', store)
+            self._expire_replace_key_locked(approval_replace_key(approval_id), 'approval_resolved')
 
     def enqueue_notification(
         self,

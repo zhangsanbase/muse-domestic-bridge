@@ -8,13 +8,21 @@ import threading
 import time
 import uuid
 
+from .approvals import (
+    approval_dedup_key,
+    approval_replace_key,
+    format_approval_list,
+    format_approval_prompt,
+    format_option_label,
+    resolve_option,
+)
 from .bridge import Bridge
 from .commands import CommandError, execute_external_command
 from .config import ConfigurationError, Secrets, write_private_json
 from .content_filter import DEFAULT_FILTER_NOTICE, OutboundContentFilter
 from .files import FileError, MAX_FILE_BYTES
 from .formatting import format_for_weixin, split_weixin_text
-from .muse import AuthExpired, MuseError
+from .muse import ApprovalsUnsupported, AuthExpired, MuseError
 from .notify import LocalNotifyServer
 from .transport import ChannelError
 
@@ -24,6 +32,10 @@ TYPING_REFRESH_SECONDS = 20.0
 TYPING_MAX_SECONDS = 120.0
 HEALTH_WRITE_INTERVAL = 30.0
 CHECKPOINT_INTERVAL = 1800.0
+APPROVALS_FAST_INTERVAL = 5.0
+APPROVALS_IDLE_INTERVAL = 30.0
+APPROVALS_FAST_WINDOW_SECONDS = 180.0
+APPROVALS_UNSUPPORTED_RETRY_SECONDS = 1800.0
 
 
 def _format_age(ts: float | None) -> str:
@@ -49,6 +61,12 @@ class WeixinBridge(Bridge):
         self._wake_lock = threading.Lock()
         self._wake_in_flight = False
         self._ext_cmd_sem = threading.Semaphore(4)
+        self._approval_cmd_sem = threading.Semaphore(2)
+        self._approvals_sync_lock = threading.Lock()
+        self._approvals_wake = threading.Event()
+        self._approvals_fast_until = 0.0
+        self.health['approvals'] = 'starting'
+        self.health['approvals_pending'] = 0
         self.secrets = Secrets(config.secrets_file)
         self.notify_server: LocalNotifyServer | None = None
         self.content_filter = OutboundContentFilter(
@@ -150,6 +168,7 @@ class WeixinBridge(Bridge):
         lines = [
             '【Muse 微信桥指令】',
             '• /status — 查看连接与队列状态',
+            '• /approve — 查看或处理 Muse 待审批弹窗（单条待审批时直接回数字 1/2/3 即可）',
             '• /notify — 查看或开关外部直推（/notify on|off [来源]）',
             '• /filter — 查看或开关出站过滤（/filter on|off|reload）',
             '• /wake — 立即唤醒 Muse VM',
@@ -244,8 +263,260 @@ class WeixinBridge(Bridge):
                 except Exception:
                     pass
 
+    def wake_approvals_poll(self, *, fast: bool = True) -> None:
+        if fast:
+            self._approvals_fast_until = max(
+                self._approvals_fast_until,
+                time.monotonic() + APPROVALS_FAST_WINDOW_SECONDS,
+            )
+        self._approvals_wake.set()
+
+    def _filter_approval_text(self, text: str, code: str | None = None) -> str:
+        if self._filter_enabled() and self.content_filter.matches(text):
+            LOG.info('weixin_approval_filtered')
+            if code:
+                return f'【Muse 待审批 #{code}】内容命中出站过滤规则，请前往 Muse 网页或 App 查看并处理。'
+            return '【Muse 待审批】内容命中出站过滤规则，请前往 Muse 网页或 App 查看并处理。'
+        return text
+
+    def _poll_approvals_once(self, *, notify: bool = True, suppress_ids: set[str] | None = None) -> list[dict]:
+        with self._approvals_sync_lock:
+            rows = self.muse.list_approvals(self.stop_event)
+            to_notify, _resolved = self.state.sync_approvals(rows)
+            with self.health_lock:
+                self.health['approvals'] = 'pending' if rows else 'idle'
+                self.health['approvals_pending'] = len(rows)
+            suppressed = suppress_ids or set()
+            pending_prompts = [(c, r, u) for c, r, u in to_notify if r.get('id') not in suppressed]
+            if notify and pending_prompts:
+                self._stop_typing()
+                now_ms = int(self.state.clock() * 1000)
+                single_pending = len(rows) == 1
+                for code, row, is_update in pending_prompts:
+                    prompt = format_approval_prompt(
+                        row,
+                        code,
+                        now_ms=now_ms,
+                        single_pending=single_pending,
+                        updated=is_update,
+                    )
+                    prompt = self._filter_approval_text(prompt, code)
+                    chunks = split_weixin_text(prompt, self.config.outbound_chunk_chars)
+                    expires_at = (row['expires_at_ms'] / 1000.0) if row.get('expires_at_ms') else None
+                    self.state.enqueue_notification(
+                        uuid.uuid4().hex,
+                        chunks,
+                        source='muse-approval',
+                        replace_key=approval_replace_key(row['id']),
+                        expires_at=expires_at,
+                        dedup_key=approval_dedup_key(row['id'], row.get('revision')),
+                    )
+                    LOG.info(
+                        'weixin_approval_notified code=%s updated=%s options=%d',
+                        code,
+                        is_update,
+                        len(row.get('options') or ()),
+                    )
+            return rows
+
+    def _approvals_loop(self) -> None:
+        failures = 0
+        unsupported_logged = False
+        while not self.stop_event.is_set():
+            if not self.baseline_ready.wait(1):
+                continue
+            if not self.state.owner():
+                self.stop_event.wait(1)
+                continue
+            try:
+                rows = self._poll_approvals_once(notify=True)
+                failures = 0
+                unsupported_logged = False
+                if rows or time.monotonic() < self._approvals_fast_until:
+                    wait_for = APPROVALS_FAST_INTERVAL
+                else:
+                    wait_for = APPROVALS_IDLE_INTERVAL
+            except ApprovalsUnsupported:
+                with self.health_lock:
+                    self.health['approvals'] = 'unsupported'
+                    self.health['approvals_pending'] = 0
+                if not unsupported_logged:
+                    LOG.info('muse_approvals_unsupported')
+                    unsupported_logged = True
+                wait_for = APPROVALS_UNSUPPORTED_RETRY_SECONDS
+            except AuthExpired:
+                with self.health_lock:
+                    self.health['approvals'] = 'auth_required'
+                self.authentication_failed()
+                wait_for = 60.0
+            except Exception as error:
+                failures += 1
+                with self.health_lock:
+                    self.health['approvals'] = 'retrying'
+                LOG.warning('muse_approvals_poll_failed type=%s', type(error).__name__)
+                wait_for = min(120.0, 10.0 * 2 ** min(failures - 1, 4))
+            if self.stop_event.is_set():
+                break
+            self._approvals_wake.wait(wait_for)
+            self._approvals_wake.clear()
+
+    def _handle_approval_command(self, args: str, key: str, chat_id: str) -> None:
+        if not getattr(self.config, 'approvals_enabled', True) or not hasattr(self.muse, 'list_approvals'):
+            self.state.queue_text('approve:' + key, chat_id, '当前未启用 Muse 审批功能。')
+            return
+        if not self._approval_cmd_sem.acquire(blocking=False):
+            self.state.queue_text('approve-busy:' + key, chat_id, '上一条审批指令仍在处理中，请稍候。')
+            return
+
+        def _reply(text: str, *, code: str | None = None) -> None:
+            safe = self._filter_approval_text(text, code)
+            chunks = split_weixin_text(safe, self.config.outbound_chunk_chars)
+            self.state.queue_text_chunks('approve:' + key, chat_id, chunks, source='muse-approval')
+
+        def _run() -> None:
+            try:
+                stripped = args.strip()
+                if not stripped or stripped.lower() in ('list', 'ls', 'status', 'refresh'):
+                    self._poll_approvals_once(notify=False)
+                    active = self.state.active_approvals()
+                    _reply(format_approval_list(active, now_ms=int(self.state.clock() * 1000)))
+                    return
+
+                tokens = stripped.split()
+                if len(tokens) == 1 and tokens[0].startswith('#'):
+                    self._poll_approvals_once(notify=False)
+                    code, row, err = self.state.find_approval(tokens[0])
+                    if err or row is None or code is None:
+                        _reply(f'未找到编号为 {tokens[0]} 的待审批项，请发送 /approve 查看当前列表。')
+                        return
+                    active = self.state.active_approvals()
+                    _reply(
+                        format_approval_prompt(
+                            row,
+                            code,
+                            now_ms=int(self.state.clock() * 1000),
+                            single_pending=(len(active) == 1),
+                            verbose=True,
+                        ),
+                        code=code,
+                    )
+                    return
+
+                if len(tokens) == 1:
+                    target, choice_token = None, tokens[0]
+                elif len(tokens) == 2:
+                    target, choice_token = tokens[0], tokens[1]
+                else:
+                    _reply('用法：/approve 查看待审批列表；/approve <选项序号> 或 /approve #<编号> <选项序号> 提交决定。')
+                    return
+
+                # Capture what the user last saw before refreshing so revision drift is caught safely.
+                expected_code, expected_row, expected_err = self.state.find_approval(target)
+                suppress_ids = {expected_row['id']} if expected_row is not None else set()
+                rows = self._poll_approvals_once(notify=True, suppress_ids=suppress_ids)
+                now_ms = int(self.state.clock() * 1000)
+
+                if expected_err == 'ambiguous' and target is None:
+                    active_now = self.state.active_approvals()
+                    if not active_now:
+                        _reply('当前待审批已过期或已在其他端处理，无需再操作。')
+                    elif len(active_now) == 1:
+                        rem_code, rem_row = active_now[0]
+                        _reply(
+                            '待审批列表刚有变化，目前仅剩 1 项，请核对后直接回复数字：\n\n'
+                            + format_approval_prompt(rem_row, rem_code, now_ms=now_ms, single_pending=True),
+                            code=rem_code,
+                        )
+                    else:
+                        _reply(
+                            '当前有多条待审批，为避免误操作未直接提交。请长按引用对应通知回复数字，或发送 /approve #<编号> <序号>：\n\n'
+                            + format_approval_list(active_now, now_ms=now_ms)
+                        )
+                    return
+
+                if expected_row is not None:
+                    fresh_row = next((r for r in rows if r.get('id') == expected_row.get('id')), None)
+                    code = expected_code
+                    if fresh_row is None:
+                        _reply(f'审批 #{code} 已过期或已在其他端处理，无需再操作。')
+                        return
+                    if fresh_row.get('revision') != expected_row.get('revision'):
+                        updated_prompt = format_approval_prompt(
+                            fresh_row,
+                            code,
+                            now_ms=now_ms,
+                            single_pending=(len(rows) == 1),
+                            updated=True,
+                        )
+                        _reply('该审批内容已更新，请重新核对后再选择：\n\n' + updated_prompt, code=code)
+                        return
+                else:
+                    code, fresh_row, err = self.state.find_approval(target)
+                    if err == 'empty':
+                        _reply('当前没有等待处理的 Muse 审批。')
+                        return
+                    if err == 'ambiguous':
+                        active_now = self.state.active_approvals()
+                        _reply(
+                            '当前有多条待审批，请指定编号，例如：/approve #1 1（或长按引用单条通知回数字）：\n\n'
+                            + format_approval_list(active_now, now_ms=now_ms)
+                        )
+                        return
+                    if err or fresh_row is None or code is None:
+                        _reply(f'未找到编号为 {target} 的待审批项，请发送 /approve 查看当前列表。')
+                        return
+
+                options = fresh_row.get('options') if isinstance(fresh_row.get('options'), list) else []
+                if not options:
+                    _reply(f'审批 #{code} 未提供可选操作，请前往 Muse 网页或 App 处理。')
+                    return
+                option = resolve_option(options, choice_token)
+                if option is None:
+                    option_lines = [f'{idx}. {format_option_label(opt)}' for idx, opt in enumerate(options, 1)]
+                    _reply(
+                        f'审批 #{code} 不支持选项「{choice_token}」。可用选项：\n'
+                        + '\n'.join(option_lines)
+                        + f'\n请回复 /approve #{code} <序号>。'
+                    )
+                    return
+
+                self.muse.decide_approval(fresh_row, option, self.stop_event)
+                self.state.mark_approval_resolved(fresh_row['id'])
+                remaining_active = self.state.active_approvals()
+                with self.health_lock:
+                    self.health['approvals'] = 'pending' if remaining_active else 'idle'
+                    self.health['approvals_pending'] = len(remaining_active)
+                self._start_typing()
+                self.wake_approvals_poll(fast=True)
+                LOG.info('weixin_approval_decided code=%s kind=%s', code, option.get('kind'))
+                _reply(f'已提交审批 #{code}：{format_option_label(option)}。Muse 将继续执行。')
+            except AuthExpired:
+                self.authentication_failed()
+                _reply('Muse 登录信息已失效，无法处理审批，需要更新 Cookie。')
+            except ApprovalsUnsupported:
+                _reply('当前 Muse 账号暂不支持远程审批接口，请前往 Muse 网页或 App 处理。')
+            except MuseError as error:
+                if error.http_status == 404:
+                    if 'fresh_row' in locals() and isinstance(fresh_row, dict) and fresh_row.get('id'):
+                        self.state.mark_approval_resolved(fresh_row['id'])
+                    _reply('该审批已过期或已在其他端处理。')
+                elif error.http_status == 409:
+                    self.wake_approvals_poll(fast=True)
+                    _reply('该审批内容刚发生变更，请发送 /approve 查看最新内容后再选择。')
+                else:
+                    LOG.warning('weixin_approval_decide_failed code=%s status=%s', error.code, error.http_status)
+                    _reply('提交审批时遇到服务异常，请稍后重试或发送 /approve 核对状态。')
+            except Exception as error:
+                LOG.warning('weixin_approval_command_failed type=%s', type(error).__name__)
+                _reply('处理审批指令时遇到异常，请稍后重试。')
+            finally:
+                self._approval_cmd_sem.release()
+
+        threading.Thread(target=_run, name='muse-approval-cmd', daemon=True).start()
+
     def on_incoming_start(self, row: dict) -> None:
         self._start_typing()
+        self.wake_approvals_poll(fast=True)
 
     def on_incoming_failed(self, row: dict) -> None:
         self._stop_typing()
@@ -285,6 +556,8 @@ class WeixinBridge(Bridge):
             muse_status = self.health.get('muse', 'unknown')
             weixin_status = self.health.get('weixin', 'polling')
             last_muse = self.health.get('last_muse_event_at')
+            approvals_status = self.health.get('approvals', 'starting')
+            approvals_pending = int(self.health.get('approvals_pending', 0))
         last_in = self.state.get('last_weixin_incoming_at')
         fstats = self.content_filter.stats()
         filter_label = f'已开启（{fstats["total"]} 条规则）' if self._filter_enabled() else '已暂停'
@@ -295,10 +568,19 @@ class WeixinBridge(Bridge):
             muted = self.state.muted_sources()
             muted_extra = f'（已静音：{", ".join(muted)}）' if muted else ''
             notify_line = f'• 外部直推：{n_state}{muted_extra}\n'
+        if not getattr(self.config, 'approvals_enabled', True):
+            approval_label = '已关闭'
+        elif approvals_status == 'unsupported':
+            approval_label = '账号暂不支持'
+        elif approvals_pending > 0:
+            approval_label = f'待处理 {approvals_pending} 项（发 /approve 查看）'
+        else:
+            approval_label = '监听中（无待审批）'
         return (
             f'【Muse 微信桥状态】\n'
             f'• Muse 连接：{muse_status}\n'
             f'• 微信通道：{weixin_status}\n'
+            f'• 审批弹窗：{approval_label}\n'
             f'• 内容过滤：{filter_label}\n'
             f'{notify_line}'
             f'• 队列：待转交 {in_pending}｜待回传 {out_pending}｜待会话恢复 {blocked}｜待核对 {unknown}\n'
@@ -429,6 +711,7 @@ class WeixinBridge(Bridge):
                     notify_provider=self._format_notify_status,
                     help_provider=self._format_help,
                     on_command=self._handle_command,
+                    on_approval_command=self._handle_approval_command,
                     external_commands=commands.keys(),
                     on_external_command=self._handle_external_command,
                 )
@@ -547,6 +830,8 @@ class WeixinBridge(Bridge):
             fingerprint = (
                 snapshot.get('muse'),
                 snapshot.get('weixin'),
+                snapshot.get('approvals'),
+                snapshot.get('approvals_pending'),
                 owner_bound,
                 json.dumps(queues, sort_keys=True),
                 last_in,
@@ -578,8 +863,16 @@ class WeixinBridge(Bridge):
             self.stop_event.wait(5)
 
     def start(self):
+        if self.muse is not None and hasattr(self.muse, 'on_approval_hint'):
+            self.muse.on_approval_hint = self.wake_approvals_poll
         super().start()
-        for name, target in (('weixin-poll', self._poll), ('weixin-typing', self._typing_loop)):
+        worker_specs = [('weixin-poll', self._poll), ('weixin-typing', self._typing_loop)]
+        if getattr(self.config, 'approvals_enabled', True) and hasattr(self.muse, 'list_approvals'):
+            worker_specs.append(('muse-approvals', self._approvals_loop))
+        else:
+            with self.health_lock:
+                self.health['approvals'] = 'disabled'
+        for name, target in worker_specs:
             thread = threading.Thread(target=target, name=name, daemon=True)
             self.threads.append(thread)
             thread.start()
@@ -599,6 +892,7 @@ class WeixinBridge(Bridge):
 
     def stop(self):
         self._typing_wake.set()
+        self._approvals_wake.set()
         if self.notify_server is not None:
             self.notify_server.shutdown()
             self.notify_server = None

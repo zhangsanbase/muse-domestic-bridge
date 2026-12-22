@@ -10,7 +10,7 @@ import stat
 from urllib.parse import urlparse
 
 
-RESERVED_COMMANDS = frozenset({"status", "help", "filter", "wake", "notify", "bind"})
+RESERVED_COMMANDS = frozenset({"status", "help", "filter", "wake", "notify", "bind", "approve", "approvals"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _COMMAND_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -183,6 +183,7 @@ class Config:
     max_message_chars: int = 20000
     outbound_chunk_chars: int = 2500
     format_markdown: bool = True
+    approvals_enabled: bool = True
     filter_words_file: Path | None = None
     filter_notice: str = "命中规则，无法显示"
     notify: NotifyConfig = field(default_factory=NotifyConfig)
@@ -223,6 +224,7 @@ class Config:
                 max_message_chars=int(raw.get("max_message_chars", 20000)),
                 outbound_chunk_chars=int(raw.get("outbound_chunk_chars", 2500)),
                 format_markdown=bool(raw.get("format_markdown", True)),
+                approvals_enabled=bool(raw.get("approvals_enabled", True)),
                 filter_words_file=filter_path,
                 filter_notice=notice,
                 notify=notify,

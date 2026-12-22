@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import quote
+from .approvals import build_decision_body, normalize_approvals
 from .files import FileError, MAX_FILE_BYTES, INLINE_FILE_BYTES, filename, workspace_path
 from .noise_framing import Decoder as _FrameDecoder, encode as _encode_frames
 
@@ -67,6 +68,7 @@ MAX_EVENT_BYTES = 1024 * 1024
 MAX_TEXT_BYTES = 1024 * 1024
 
 _CATCHUP_HINT = object()
+_APPROVAL_HINT = object()
 
 
 class MuseError(RuntimeError):
@@ -88,6 +90,10 @@ class AuthExpired(MuseError):
 
 class DeliveryUnknown(MuseError):
     """Submission may have reached Muse. Never automatically resend it."""
+
+
+class ApprovalsUnsupported(MuseError):
+    """Sentinel approvals endpoint is unavailable for this account."""
 
 
 class _Cancelled(Exception):
@@ -485,9 +491,15 @@ class MainChatClient:
     remembered in memory; durable submission state belongs to the application.
     """
 
-    def __init__(self, cookie_provider: Callable[[], str], on_event: Callable[[dict], None]):
+    def __init__(
+        self,
+        cookie_provider: Callable[[], str],
+        on_event: Callable[[dict], None],
+        on_approval_hint: Callable[[], None] | None = None,
+    ):
         self.cookie_provider = cookie_provider
         self.on_event = on_event
+        self.on_approval_hint = on_approval_hint
         self._send_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._auth_cache: dict[str, Any] = {}
@@ -754,6 +766,67 @@ class MainChatClient:
         finally:
             gateway.close()
 
+    def list_approvals(self, stop_event=None) -> list[dict]:
+        """Fetch active pending human-in-the-loop approvals from Muse sentinel."""
+        gateway = self._connect(stop_event)
+        try:
+            response = gateway.call_json("egress.approvals", body={}, timeout=CALL_TIMEOUT)
+            return normalize_approvals(response)
+        except _Cancelled:
+            raise
+        except _UpstreamGatewayError as error:
+            if error.status in (404, 501):
+                raise ApprovalsUnsupported(
+                    "approvals_unsupported",
+                    "approvals",
+                    retryable=False,
+                    http_status=error.status,
+                    error_type=type(error).__name__,
+                ) from None
+            raise _safe_error(error, "approvals") from None
+        except Exception as error:
+            raise _safe_error(error, "approvals") from None
+        finally:
+            gateway.close()
+
+    def decide_approval(self, approval: dict, option: dict, stop_event=None) -> dict:
+        """Submit a user's decision for a pending sentinel approval."""
+        body = build_decision_body(approval, option)
+        aid = body["approval_id"]
+        gateway = self._connect(stop_event)
+        try:
+            response = gateway.call_json(
+                "egress.approval.decide",
+                path_params={"approval_id": aid},
+                body=body,
+                timeout=CALL_TIMEOUT,
+            )
+            return response if isinstance(response, dict) else {"ok": True}
+        except _Cancelled:
+            raise
+        except _UpstreamGatewayError as error:
+            if error.status == 501:
+                raise ApprovalsUnsupported(
+                    "approvals_unsupported",
+                    "approval_decide",
+                    retryable=False,
+                    http_status=error.status,
+                    error_type=type(error).__name__,
+                ) from None
+            if error.status in (400, 404, 409, 422):
+                raise MuseError(
+                    "approval_rejected",
+                    "approval_decide",
+                    retryable=False,
+                    http_status=error.status,
+                    error_type=type(error).__name__,
+                ) from None
+            raise _safe_error(error, "approval_decide") from None
+        except Exception as error:
+            raise _safe_error(error, "approval_decide") from None
+        finally:
+            gateway.close()
+
     def history(self, after_seq: int = 0, limit: int = HISTORY_WINDOW) -> list[dict]:
         if not isinstance(after_seq, int) or after_seq < 0 or not isinstance(limit, int) or limit < 1:
             raise ValueError("after_seq must be nonnegative and limit must be positive")
@@ -828,10 +901,13 @@ class MainChatClient:
                     event = json.loads(line)
                     if not isinstance(event, dict) or event.get("type") != "event":
                         continue
+                    name = event.get("event")
+                    if name == "approvals.snapshot":
+                        put(_APPROVAL_HINT)
+                        continue
                     payload = event.get("payload")
                     if not isinstance(payload, dict) or payload.get("role") == "user" or payload.get("is_thread") is True:
                         continue
-                    name = event.get("event")
                     if name == 'delta.presentation':
                         rows = _normalized_presentations(event, source='live')
                         if rows:
@@ -962,6 +1038,13 @@ class MainChatClient:
                 elif item is _CATCHUP_HINT:
                     backoff = 1.0
                     schedule_catchup(0.5)
+                elif item is _APPROVAL_HINT:
+                    backoff = 1.0
+                    if callable(self.on_approval_hint):
+                        try:
+                            self.on_approval_hint()
+                        except Exception:
+                            LOGGER.warning("muse_approval_hint_failed")
                 elif isinstance(item, dict):
                     emit(item)
                     backoff = 1.0
