@@ -133,6 +133,9 @@ class Bridge:
                 if self.state.get('attachment_baseline_seq') is None:
                     # Upgrades must not dump old attachments into the private chat.
                     self.state.put('attachment_baseline_seq', max((int(event.get('seq') or 0) for event in history), default=0))
+                if self.state.get('presentation_baseline_seq') is None:
+                    # Upgrades must not dump old presentation cards into the private chat.
+                    self.state.put('presentation_baseline_seq', max((int(event.get('seq') or 0) for event in history), default=0))
                 if self.state.get("baseline_seq") is None:
                     baseline = max((int(event.get("seq") or 0) for event in history), default=0)
                     self.state.put("baseline_seq", baseline)
@@ -195,6 +198,17 @@ class Bridge:
                                 answer = self.muse.send_file_reference(item, row['request_id'])
                             else:
                                 answer = self.muse.send_file(payload['filename'], mime_type, data, row['request_id'])
+                    elif row['kind'] == 'option':
+                        payload = json.loads(row['payload'])
+                        if hasattr(self.muse, 'send_option_selection'):
+                            answer = self.muse.send_option_selection(
+                                row['text'],
+                                payload,
+                                int(payload.get('option_index', 0)),
+                                row['request_id'],
+                            )
+                        else:
+                            answer = self.muse.send_text(row['text'], row['request_id'])
                     else:
                         answer = self.muse.send_text(row["text"], row["request_id"])
                     if answer.get("status") != "accepted":

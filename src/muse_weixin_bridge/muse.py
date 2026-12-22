@@ -30,9 +30,16 @@ import threading
 import time
 from typing import Any
 from urllib.parse import quote
+import uuid
 from .approvals import build_decision_body, normalize_approvals
 from .files import FileError, MAX_FILE_BYTES, INLINE_FILE_BYTES, filename, workspace_path
 from .noise_framing import Decoder as _FrameDecoder, encode as _encode_frames
+from .widgets import (
+    build_option_message_origin,
+    extract_option_widgets,
+    extract_presentation_widget,
+    strip_widget_placeholders,
+)
 
 from curl_cffi import CurlECode, CurlError, CurlInfo, CurlWsFlag
 from curl_cffi.requests import WebSocket
@@ -69,6 +76,7 @@ MAX_TEXT_BYTES = 1024 * 1024
 
 _CATCHUP_HINT = object()
 _APPROVAL_HINT = object()
+_WIDGET_STATE_EVENT = "widget_state"
 
 
 class MuseError(RuntimeError):
@@ -409,7 +417,15 @@ def _normalized(event: dict, *, source: str, text: str | None = None,
         sequence = _integer(event.get("seq")) if _integer(event.get("seq")) is not None else sequence
     if text is None:
         text = _final_text(payload, message_id)
-    if not isinstance(text, str) or not text:
+    option_widgets = extract_option_widgets(payload) if role == "assistant" else []
+    if isinstance(text, str):
+        if role == "assistant":
+            text = strip_widget_placeholders(text)
+    elif option_widgets:
+        text = ""
+    else:
+        return None
+    if not text and not option_widgets:
         return None
     if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         raise MuseError("message_too_large", "normalize", retryable=False)
@@ -418,6 +434,8 @@ def _normalized(event: dict, *, source: str, text: str | None = None,
         return None
     result = dict(message_id=message_id, seq=sequence, role=role, text=text,
                   completed=True, source=source)
+    if option_widgets:
+        result["widgets"] = option_widgets
     for key in ("reply_to_message_id", "session_id", "is_thread"):
         value = payload.get(key, event.get(key))
         if isinstance(value, (str, bool)):
@@ -462,9 +480,14 @@ def _normalized_file(event: dict, *, source: str) -> dict | None:
 
 def _normalized_presentations(event: dict, *, source: str) -> list[dict]:
     payload = event.get('payload')
-    if not isinstance(payload, dict) or payload.get('kind') != 'image':
+    if not isinstance(payload, dict):
+        return []
+    if payload.get('kind') != 'image':
         row = _normalized_file(event, source=source)
-        return [row] if row is not None else []
+        if row is not None:
+            return [row]
+        pres = extract_presentation_widget(event, source=source)
+        return [pres] if pres is not None else []
     data = payload.get('data')
     images = data.get('images') if isinstance(data, dict) else None
     if not isinstance(images, list):
@@ -496,10 +519,12 @@ class MainChatClient:
         cookie_provider: Callable[[], str],
         on_event: Callable[[dict], None],
         on_approval_hint: Callable[[], None] | None = None,
+        on_widget_state_updated: Callable[[str, str | None, int | None], None] | None = None,
     ):
         self.cookie_provider = cookie_provider
         self.on_event = on_event
         self.on_approval_hint = on_approval_hint
+        self.on_widget_state_updated = on_widget_state_updated
         self._send_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._auth_cache: dict[str, Any] = {}
@@ -600,6 +625,52 @@ class MainChatClient:
             raise ValueError("text must not be empty")
         return self._send_items([{"type":"text", "text":text}], request_id)
 
+    def send_option_selection(self, text: str, widget: dict, option_index: int, request_id: str) -> dict:
+        """Submit a quick-reply option selection with options_widget provenance."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must not be empty")
+        metadata = None
+        if isinstance(widget, dict) and isinstance(widget.get("widget_id"), str) and widget["widget_id"]:
+            metadata = {
+                "message_origin": build_option_message_origin(widget, option_index, str(uuid.uuid4()))
+            }
+        result = self._send_items([{"type": "text", "text": text}], request_id, metadata=metadata)
+        # Best-effort cross-client widget state persistence; never resend chat or fail the turn.
+        if (
+            result.get("status") == "accepted"
+            and isinstance(widget, dict)
+            and isinstance(widget.get("widget_id"), str)
+            and widget["widget_id"]
+        ):
+            self._persist_widget_selection(
+                widget["widget_id"],
+                int(widget.get("version") or 0),
+                text,
+            )
+        return result
+
+    def _persist_widget_selection(self, widget_id: str, base_version: int, selected_text: str) -> bool:
+        gateway = None
+        try:
+            gateway = self._connect()
+            gateway.call_json(
+                "widgets.state.set",
+                body={
+                    "widget_id": widget_id,
+                    "base_version": max(0, int(base_version)),
+                    "mutation_id": str(uuid.uuid4()),
+                    "state": {"selectedText": selected_text},
+                },
+                timeout=10.0,
+            )
+            return True
+        except Exception as error:
+            LOGGER.info("muse_widget_state_persist_skipped type=%s", type(error).__name__)
+            return False
+        finally:
+            if gateway is not None:
+                gateway.close()
+
     def send_file(self, name: str, mime_type: str, data: bytes, request_id: str) -> dict:
         if not isinstance(data, bytes) or not data:
             raise FileError('empty_attachment')
@@ -681,7 +752,7 @@ class MainChatClient:
             items.append({'type':'text','text':text})
         return self._send_items(items, request_id)
 
-    def _send_items(self, items: list[dict], request_id: str) -> dict:
+    def _send_items(self, items: list[dict], request_id: str, *, metadata: dict | None = None) -> dict:
         if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
             raise ValueError("request_id must be a nonempty string of at most 256 characters")
         with self._send_lock:
@@ -697,10 +768,13 @@ class MainChatClient:
             while len(self._submissions) > 2048:
                 self._submissions.popitem(last=False)
             try:
-                acknowledgement = gateway.call_json("chat.stream", body={
+                body: dict[str, Any] = {
                     "items": items,
                     "node_id": self._node_id,
-                }, timeout=CALL_TIMEOUT)
+                }
+                if isinstance(metadata, dict) and metadata:
+                    body["metadata"] = metadata
+                acknowledgement = gateway.call_json("chat.stream", body=body, timeout=CALL_TIMEOUT)
                 if (not isinstance(acknowledgement, dict)
                         or not isinstance(acknowledgement.get("message_id"), str)
                         or not acknowledgement["message_id"]):
@@ -905,6 +979,29 @@ class MainChatClient:
                     if name == "approvals.snapshot":
                         put(_APPROVAL_HINT)
                         continue
+                    if name == "widget.state_updated":
+                        w_payload = event.get("payload")
+                        if isinstance(w_payload, dict):
+                            wid = w_payload.get("widget_id") or w_payload.get("id")
+                            w_state = w_payload.get("state")
+                            if isinstance(w_state, str):
+                                try:
+                                    w_state = json.loads(w_state)
+                                except (ValueError, RecursionError):
+                                    w_state = {}
+                            if isinstance(wid, str) and wid:
+                                picked = None
+                                ver = None
+                                if isinstance(w_state, dict):
+                                    inner = w_state.get("data") if isinstance(w_state.get("data"), dict) else w_state
+                                    raw_picked = inner.get("selectedText")
+                                    if isinstance(raw_picked, str) and raw_picked.strip():
+                                        picked = raw_picked.strip()
+                                    raw_ver = w_state.get("version")
+                                    if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
+                                        ver = raw_ver
+                                put((_WIDGET_STATE_EVENT, wid, picked, ver))
+                        continue
                     payload = event.get("payload")
                     if not isinstance(payload, dict) or payload.get("role") == "user" or payload.get("is_thread") is True:
                         continue
@@ -1045,6 +1142,13 @@ class MainChatClient:
                             self.on_approval_hint()
                         except Exception:
                             LOGGER.warning("muse_approval_hint_failed")
+                elif isinstance(item, tuple) and len(item) == 4 and item[0] == _WIDGET_STATE_EVENT:
+                    backoff = 1.0
+                    if callable(self.on_widget_state_updated):
+                        try:
+                            self.on_widget_state_updated(item[1], item[2], item[3])
+                        except Exception:
+                            LOGGER.warning("muse_widget_state_callback_failed")
                 elif isinstance(item, dict):
                     emit(item)
                     backoff = 1.0

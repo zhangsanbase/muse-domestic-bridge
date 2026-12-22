@@ -30,6 +30,14 @@ python3 -m venv .venv
   - `/approve 1` 或 `/approve #1 1`：显式提交第 1 个选项（也支持 `允许` / `始终` / `拒绝`、`allow` / `always` / `deny`）；
 - 提交前会自动复核审批修订号（`expected_message_revision`）：若审批内容发生变化，桥接会拒绝提交旧决定并把最新内容回传供重新确认；若已在网页/App 端处理或已过期，未发出的提示会自动失效，不会误发。
 
+## Muse 对话选项卡片与互动卡片（`/pick`）
+
+当 Muse 在回复中附带快捷选项按钮（`widgets` 中的 `kind: "option"`）或非图片/文件的展示卡片（`delta.presentation`，如外链卡片、行动卡片、HTML 卡片的 `fallback_text` 等）时：
+
+- 微信桥会自动清理正文里的 `[hatch_widget:...]` 占位符，将可选项整理成带序号的 `【可选回复】` 列表随回复发出；
+- 在没有待处理安全审批的前提下，**直接回复数字**（如 `1` / `2` / `3`）、长按引用该消息回数字，或发 `/pick <序号>`，桥接会按 Muse `options_widget` 协议回传原始选项文本并尽力同步选中状态；
+- 若不想选预设项，直接打字发普通消息即可继续对话（旧选项会自动清除）；在 Muse 网页/App 端已选过时，收到 `widget.state_updated` 也会自动清除本地待选状态。
+
 ## systemd
 
 ```bash

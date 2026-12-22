@@ -10,6 +10,7 @@ from .files import filename
 _SOURCE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CMD_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _APPROVAL_HEADER_RE = re.compile(r"【Muse 待审批(?:（已更新）)?\s*#(\d+)(?:\s*·[^】]*)?】")
+OPTION_WIDGET_TTL_SECONDS = 86400.0
 
 
 def normalize_source_slug(value: str | None) -> str | None:
@@ -35,6 +36,7 @@ class WeixinState(State):
             if self.get('baseline_seq') is None:
                 self._put('baseline_seq', baseline)
                 self._put('attachment_baseline_seq', baseline)
+                self._put('presentation_baseline_seq', baseline)
                 self._put('weixin_cursor', credentials.get('cursor', ''))
                 self._put('weixin_context', {'token': credentials.get('context_token'),
                     'updated': credentials.get('context_updated', 0), 'version': 1})
@@ -131,6 +133,27 @@ class WeixinState(State):
         match = _APPROVAL_HEADER_RE.search(str(raw))
         return match.group(1) if match else None
 
+    def _ref_contains_option_marker(self, ref) -> bool:
+        if not isinstance(ref, dict):
+            return False
+        mi = ref.get("message_item")
+        if isinstance(mi, list):
+            mi = next((x for x in mi if isinstance(x, dict)), {}) or {}
+        if not isinstance(mi, dict):
+            mi = {}
+        raw = (mi.get("text_item") or {}).get("text") or ref.get("title") or ""
+        if "【可选回复】" in str(raw):
+            return True
+        ref_id = str(mi.get("msg_id") or ref.get("msg_id") or "")
+        if ref_id:
+            row = self.db.execute(
+                "SELECT text FROM outbox WHERE remote_id=? ORDER BY rowid DESC LIMIT 1",
+                (ref_id,),
+            ).fetchone()
+            if row and row['text'] and "【可选回复】" in str(row['text']):
+                return True
+        return False
+
     def ingest(
         self,
         result,
@@ -193,6 +216,7 @@ class WeixinState(State):
                     ref = self._extract_ref(msg, items)
                     if ref:
                         caption = self._ref_prefix(ref) + caption
+                    self._put('muse_option_widget', None)
                     self._insert_incoming('wx:' + mid + ':images', user_id, '', 'file', {'media_kind':'image',
                         'caption':caption,'images':[{'file_key':image,'filename':'image','size':None} for image in images]})
                 for index, item in enumerate(items):
@@ -269,6 +293,26 @@ class WeixinState(State):
                             else:
                                 self._queue_text('approve:' + key, user_id, '当前未启用 Muse 审批功能。')
                             continue
+                        if cmd == '/pick' or cmd.startswith('/pick '):
+                            arg = cmd[5:].strip()
+                            opt_widget = self._active_option_widget_locked(now)
+                            if not opt_widget:
+                                self._queue_text('pick:' + key, user_id, '当前没有等待选择的可选回复。')
+                                continue
+                            opts = opt_widget['options']
+                            if not arg:
+                                lines = ['【当前可选回复】']
+                                for idx, label in enumerate(opts, 1):
+                                    lines.append(f'{idx}. {label}')
+                                range_hint = f'1~{len(opts)}' if len(opts) > 1 else '1'
+                                lines.append(f'直接回数字 {range_hint} 或发 /pick <序号> 提交选择。')
+                                self._queue_text('pick:' + key, user_id, '\n'.join(lines))
+                                continue
+                            if arg.isdecimal() and 1 <= int(arg) <= len(opts):
+                                self._enqueue_option_pick_locked(key, user_id, opt_widget, int(arg) - 1)
+                            else:
+                                self._queue_text('pick:' + key, user_id, f'请输入有效选项序号（1~{len(opts)}），或发 /pick 查看选项。')
+                            continue
                         if cmd.startswith('/') and ext_cmd_set:
                             parts = cmd[1:].split(None, 1)
                             cmd_name = parts[0].lower() if parts else ''
@@ -281,25 +325,36 @@ class WeixinState(State):
                                 continue
                         text = raw_text
                         ref = item.get('ref_msg') or msg.get('ref_msg')
+                        handled_shortcut = False
                         if callable(on_approval_command):
                             quoted_code = self._quoted_approval_code(ref)
                             if quoted_code is not None:
                                 _qcode, qrow, qerr = self.find_approval(quoted_code)
                                 if not qerr and qrow is not None and resolve_option(qrow.get('options') or [], cmd) is not None:
                                     pending_approval_commands.append((f'#{quoted_code} {cmd}', key, user_id))
-                                    continue
+                                    handled_shortcut = True
                             elif not ref and cmd.isdecimal():
                                 active = self.active_approvals()
                                 if active:
                                     max_opts = max((len(arow.get('options') or ()) for _, arow in active), default=0)
                                     if 1 <= int(cmd) <= max_opts:
                                         pending_approval_commands.append((cmd, key, user_id))
-                                        continue
+                                        handled_shortcut = True
+                        if handled_shortcut:
+                            continue
+                        if cmd.isdecimal() and (not ref or self._ref_contains_option_marker(ref)):
+                            opt_widget = self._active_option_widget_locked(now)
+                            if opt_widget is not None:
+                                opts = opt_widget['options']
+                                if 1 <= int(cmd) <= len(opts):
+                                    self._enqueue_option_pick_locked(key, user_id, opt_widget, int(cmd) - 1)
+                                    continue
                         if ref:
                             text = self._ref_prefix(ref) + text
                         if len(text) > max_chars:
                             self._queue_text('oversize:' + key, user_id, '这条文字太长，请分成几条发送。')
                         else:
+                            self._put('muse_option_widget', None)
                             self._insert_incoming(key, user_id, text, 'text', {})
                     elif item_type == 3 and isinstance(item.get('voice_item'), dict):
                         voice_text = (item['voice_item'].get('text') or '').strip()
@@ -310,6 +365,7 @@ class WeixinState(State):
                             if len(text) > max_chars:
                                 self._queue_text('oversize:' + key, user_id, '这条语音转文字太长，请分段发送。')
                             else:
+                                self._put('muse_option_widget', None)
                                 self._insert_incoming(key, user_id, text, 'text', {})
                         else:
                             self._queue_text('unsupported:' + key, user_id,
@@ -320,6 +376,7 @@ class WeixinState(State):
                             size = int(file['len']) if file.get('len') is not None else None
                         except (TypeError, ValueError):
                             size = -1
+                        self._put('muse_option_widget', None)
                         self._insert_incoming(key, user_id, '', 'file', {
                             'filename': filename(file.get('file_name')), 'file_key': file, 'size': size})
                     elif item_type != 2 or not isinstance(item.get('image_item'), dict):
@@ -549,6 +606,88 @@ class WeixinState(State):
                     store['next_code'] = 1
                 self._put('muse_approvals', store)
             self._expire_replace_key_locked(approval_replace_key(approval_id), 'approval_resolved')
+
+    def _active_option_widget_locked(self, now: float | None = None) -> dict | None:
+        raw = self.get('muse_option_widget')
+        if not isinstance(raw, dict):
+            return None
+        wid = raw.get('widget_id')
+        opts = raw.get('options')
+        if not isinstance(wid, str) or not wid or not isinstance(opts, list) or not opts:
+            return None
+        created_at = float(raw.get('created_at') or 0)
+        current = self.clock() if now is None else now
+        if created_at and current - created_at > OPTION_WIDGET_TTL_SECONDS:
+            return None
+        return raw
+
+    def active_option_widget(self) -> dict | None:
+        with self.lock:
+            return self._active_option_widget_locked()
+
+    def set_active_option_widget(self, widget: dict, *, message_id: str | None = None) -> None:
+        if not isinstance(widget, dict):
+            return
+        wid = widget.get('widget_id')
+        opts = widget.get('options')
+        if not isinstance(wid, str) or not wid or not isinstance(opts, list) or not opts:
+            return
+        record = {
+            'widget_id': wid,
+            'message_id': message_id or widget.get('message_id'),
+            'title': widget.get('title'),
+            'options': [str(o) for o in opts if isinstance(o, str) and o],
+            'version': int(widget.get('version') or 0),
+            'created_at': self.clock(),
+        }
+        if not record['options']:
+            return
+        with self.lock, self.db:
+            self._put('muse_option_widget', record)
+
+    def clear_active_option_widget(self, widget_id: str | None = None) -> None:
+        with self.lock, self.db:
+            current = self.get('muse_option_widget')
+            if not isinstance(current, dict):
+                return
+            if widget_id is None or current.get('widget_id') == widget_id:
+                self._put('muse_option_widget', None)
+
+    def update_option_widget_state(
+        self,
+        widget_id: str,
+        selected_text: str | None,
+        version: int | None,
+    ) -> None:
+        if not isinstance(widget_id, str) or not widget_id:
+            return
+        with self.lock, self.db:
+            current = self.get('muse_option_widget')
+            if not isinstance(current, dict) or current.get('widget_id') != widget_id:
+                return
+            if isinstance(selected_text, str) and selected_text.strip():
+                self._put('muse_option_widget', None)
+                return
+            if isinstance(version, int) and not isinstance(version, bool) and version >= 0:
+                current['version'] = version
+                self._put('muse_option_widget', current)
+
+    def _enqueue_option_pick_locked(self, key: str, user_id: str, widget: dict, option_index: int) -> str:
+        label = widget['options'][option_index]
+        self._insert_incoming(
+            key,
+            user_id,
+            label,
+            'option',
+            {
+                'widget_id': widget['widget_id'],
+                'message_id': widget.get('message_id'),
+                'option_index': option_index,
+                'version': int(widget.get('version') or 0),
+            },
+        )
+        self._put('muse_option_widget', None)
+        return label
 
     def enqueue_notification(
         self,

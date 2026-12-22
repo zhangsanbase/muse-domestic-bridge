@@ -25,6 +25,7 @@ from .formatting import format_for_weixin, split_weixin_text
 from .muse import ApprovalsUnsupported, AuthExpired, MuseError
 from .notify import LocalNotifyServer
 from .transport import ChannelError
+from .widgets import format_option_widget_suffix
 
 LOG = logging.getLogger(__name__)
 
@@ -169,6 +170,7 @@ class WeixinBridge(Bridge):
             '【Muse 微信桥指令】',
             '• /status — 查看连接与队列状态',
             '• /approve — 查看或处理 Muse 待审批弹窗（单条待审批时直接回数字 1/2/3 即可）',
+            '• /pick — 查看或选择 Muse 对话选项卡片（直接回数字也可选择）',
             '• /notify — 查看或开关外部直推（/notify on|off [来源]）',
             '• /filter — 查看或开关出站过滤（/filter on|off|reload）',
             '• /wake — 立即唤醒 Muse VM',
@@ -521,6 +523,15 @@ class WeixinBridge(Bridge):
     def on_incoming_failed(self, row: dict) -> None:
         self._stop_typing()
 
+    def _on_widget_state_updated(
+        self,
+        widget_id: str,
+        selected_text: str | None,
+        version: int | None,
+    ) -> None:
+        if hasattr(self.state, 'update_option_widget_state'):
+            self.state.update_option_widget_state(widget_id, selected_text, version)
+
     def receive_muse(self, event: dict) -> None:
         if event.get("is_thread") is True or event.get("role") != "assistant" or not event.get("completed"):
             return
@@ -530,19 +541,38 @@ class WeixinBridge(Bridge):
                 self.health["last_muse_event_at"] = time.time()
             self.state.record_muse(event, [])
             return
-        text = event.get("text")
-        if not isinstance(text, str) or not text:
+        raw_text = event.get("text")
+        text = raw_text if isinstance(raw_text, str) else ""
+        widgets = event.get("widgets") if isinstance(event.get("widgets"), list) else []
+        if not text and not widgets:
             return
         self._stop_typing()
         with self.health_lock:
             self.health["last_muse_event_at"] = time.time()
-        if self._filter_enabled() and self.content_filter.matches(text):
+        formatted = (
+            format_for_weixin(text)
+            if (text and getattr(self.config, "format_markdown", True))
+            else text
+        )
+        suffix, primary_widget = format_option_widget_suffix(widgets, body_text=formatted)
+        raw_check = f"{text}\n{suffix}" if (text and suffix) else (text or suffix)
+        if self._filter_enabled() and self.content_filter.matches(raw_check):
             LOG.info("weixin_outbound_filtered")
-            self.state.record_muse(event, [self.content_filter.notice])
+            recorded = self.state.record_muse(event, [self.content_filter.notice])
+            if recorded and hasattr(self.state, 'clear_active_option_widget'):
+                self.state.clear_active_option_widget()
             return
-        formatted = format_for_weixin(text) if getattr(self.config, "format_markdown", True) else text
-        chunks = split_weixin_text(formatted, self.config.outbound_chunk_chars)
-        self.state.record_muse(event, chunks)
+        combined = f"{formatted}\n\n{suffix}" if (formatted and suffix) else (formatted or suffix)
+        if not combined:
+            return
+        chunks = split_weixin_text(combined, self.config.outbound_chunk_chars)
+        recorded = self.state.record_muse(event, chunks)
+        if recorded:
+            if primary_widget is not None and hasattr(self.state, 'set_active_option_widget'):
+                self.state.set_active_option_widget(primary_widget, message_id=event.get('message_id'))
+                LOG.info('weixin_option_widget_registered options=%d', len(primary_widget.get('options') or ()))
+            elif event.get('kind') != 'presentation' and hasattr(self.state, 'clear_active_option_widget'):
+                self.state.clear_active_option_widget()
 
     def _format_status(self) -> str:
         counts = self.state.counts()
@@ -865,6 +895,8 @@ class WeixinBridge(Bridge):
     def start(self):
         if self.muse is not None and hasattr(self.muse, 'on_approval_hint'):
             self.muse.on_approval_hint = self.wake_approvals_poll
+        if self.muse is not None and hasattr(self.muse, 'on_widget_state_updated'):
+            self.muse.on_widget_state_updated = self._on_widget_state_updated
         super().start()
         worker_specs = [('weixin-poll', self._poll), ('weixin-typing', self._typing_loop)]
         if getattr(self.config, 'approvals_enabled', True) and hasattr(self.muse, 'list_approvals'):

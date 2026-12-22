@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.0b6
+
+新增微信端 Muse 审批弹窗同步与对话选项/互动卡片双向支持：
+
+- **Muse 权限/外发审批弹窗同步与远程批复（`approvals.py`、`muse.py`、`weixin_state.py`、`runtime.py`）**：
+  - 接入 Muse `sentinel` 服务的 `egress.approvals`、`egress.approval.decide` 与实时流 `approvals.snapshot` 唤醒；发消息后 3 分钟内或存在待审批时每 5 秒轮询，闲置时每 30 秒巡检，账号不支持时（404/501）优雅降级不影响主聊天。
+  - 将待审批摘要精简为紧凑微信卡片（合并目标地址与剩余有效时间，短编号在队列清空后自动重置回 `#1`；发 `/approve #1` 可查看完整详情），并受出站敏感词过滤保护且不受 `/notify off` 静音影响。
+  - 支持微信内直接批复：单条待审批时直接回数字 `1`/`2`/`3`；多条待审批时裸数字会被安全拦截并列出完整待审批列表，可通过长按引用回数字（按 `approval_id` 精确校验）或 `/approve [#编号] <序号|允许|始终|拒绝>` 提交；提交前校验 `expected_message_revision` 防止审批内容变更后误批，已在其他端处理或过期时自动淘汰未发出提示。
+- **Muse 对话选项卡片与非媒体展示卡片（`widgets.py`、`muse.py`、`bridge.py`、`weixin_state.py`、`runtime.py`）**：
+  - 自动清理正文中的 `[hatch_widget:...]` / `[[hatch_widget:...]]` 占位符，解析 `widgets` 中的 `kind: "option"` 快捷选项（含纯 widget 回复与 JSON 字符串编码字段）并渲染为带序号的 `【可选回复】` 列表。
+  - 无待处理安全审批时，直接回复数字、长按引用该消息回数字或发 `/pick <序号>` 即可按 `options_widget` 协议回传原始选项文本并调用 `widgets.state.set` 跨端同步已选状态；支持监听 `widget.state_updated` 自动清除已在网页/App 端处理过的选项，自由打字回复也会自动清除旧待选状态。
+  - 支持转发 `external_link`、`internal_link_action_card`、`space_build_completed`、`html`（`fallback_text`）、`voice_options` 等非图片/文件 `delta.presentation` 卡片，新增 `presentation_baseline_seq` 防止升级时倒灌历史卡片。
+- **离线单测与文档**：新增 `tests/weixin/test_approvals.py` 与 `tests/weixin/test_widgets.py`（微信与公共测试共 123 项通过），更新 `docs/weixin.md` 与 `/help` 说明。
+
 ## 0.1.0b5
 
 修复微信桥图片/附件 47~64 秒延迟与实时流 45 秒空闲重连风暴：
