@@ -274,3 +274,141 @@ def test_weixin_bridge_filter_replaces_entire_long_message_and_toggle(state, tmp
     replies = [r[0] for r in state.db.execute("SELECT text FROM outbox WHERE id LIKE 'filter:%' ORDER BY rowid")]
     assert len(replies) == 3 and '已暂停' in replies[0] and '已开启' in replies[1] and '已重载' in replies[2]
 
+
+def test_live_reply_triggers_fast_history_catchup_for_images(monkeypatch):
+    from muse_cli.gateway import ServiceFrame
+
+    class FakeStreamGateway:
+        def __init__(self, frames, stop):
+            self.frames = list(frames)
+            self.stop = stop
+
+        def _open(self, method, **kwargs):
+            return 1
+
+        def _read_frame(self):
+            if self.frames:
+                return self.frames.pop(0)
+            while not self.stop.is_set():
+                time.sleep(0.01)
+            raise muse._Cancelled()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(muse, 'HISTORY_CATCHUP_DELAY', 0.05)
+    monkeypatch.setattr(muse, 'HISTORY_POLL_LIVE_SECONDS', 90.0)
+    stop = threading.Event()
+    events = []
+    history_calls = []
+
+    text_live = {
+        'type': 'event',
+        'event': 'delta.message_done',
+        'payload': {'message_id': 'm-live', 'message_seq': 200, 'display_text': '图画好了', 'status': 'completed'},
+    }
+    resp = ServiceFrame(stream_id=1)
+    resp.response.status = 200
+    body = ServiceFrame(stream_id=1)
+    body.body_chunk.data = (json.dumps(text_live) + '\n').encode()
+
+    def fake_history(after_seq, limit, stop_event=None):
+        history_calls.append(limit)
+        if len(history_calls) == 1:
+            return []
+        img_event = {
+            'seq': 201,
+            'event_name': 'delta.presentation',
+            'payload': {
+                'kind': 'image', 'role': 'assistant', 'message_id': 'm-img', 'id': 'w-1',
+                'seq': 201, 'is_thread': False,
+                'data': {'images': [{'path': 'workspace/pic.png', 'label': 'pic.png', 'byte_len': 123, 'mime': 'image/png'}]},
+            },
+        }
+        return muse._normalized_presentations(img_event, source='history')
+
+    def on_event(row):
+        events.append(row)
+        if row.get('kind') == 'file':
+            stop.set()
+
+    client = muse.MainChatClient(lambda: 'hatch_sess=fake', on_event)
+    monkeypatch.setattr(client, '_connect', lambda st=None: FakeStreamGateway([resp, body], st))
+    monkeypatch.setattr(client, '_history', fake_history)
+
+    t0 = time.monotonic()
+    client.watch(stop)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert any(e.get('kind') == 'file' and e.get('seq') == 201 for e in events)
+    # First poll is full startup window; second is fast 20-record catch-up triggered by live reply!
+    assert history_calls[0] == muse.HISTORY_WINDOW
+    assert muse.HISTORY_CATCHUP_LIMIT in history_calls[1:]
+
+
+def test_live_presentation_allows_missing_role_but_rejects_user():
+    live_no_role = {
+        'event': 'delta.presentation',
+        'seq': 300,
+        'payload': {
+            'kind': 'image', 'message_id': 'm1', 'id': 'w1', 'seq': 300, 'is_thread': False,
+            'data': {'images': [{'path': 'workspace/a.png', 'label': 'a.png'}]},
+        },
+    }
+    rows = muse._normalized_presentations(live_no_role, source='live')
+    assert len(rows) == 1 and rows[0]['file']['media_kind'] == 'image'
+    # User role must still be rejected even in live mode
+    live_user = dict(live_no_role, payload=dict(live_no_role['payload'], role='user'))
+    assert muse._normalized_presentations(live_user, source='live') == []
+
+
+def test_bounded_websocket_ping_keepalive_extends_idle_deadline(monkeypatch):
+    from curl_cffi import CurlECode, CurlError, CurlWsFlag
+
+    clock = [0.0]
+    monkeypatch.setattr(muse.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(muse, 'select', lambda *a, **kw: ([], [], []))
+    monkeypatch.setattr(muse, 'WS_PING_INTERVAL', 10.0)
+    monkeypatch.setattr(muse, 'RECEIVE_TIMEOUT', 20.0)
+
+    pings = []
+
+    class FakeCurl:
+        def getinfo(self, _):
+            return 1
+
+        def ws_send(self, payload, flags):
+            pings.append((payload, flags))
+            return len(payload)
+
+    class TestWS(muse._BoundedWebSocket):
+        @property
+        def curl(self):
+            return fake_curl
+
+    fake_curl = FakeCurl()
+    ws = TestWS(muse._Stop())
+
+    # Simulate: EAGAIN until t=11 (triggers PING), PONG at t=12 (refreshes deadline to t=32),
+    # then real data frame at t=25 (past the original t=20 deadline!).
+    step = [0]
+
+    def fake_recv_fragment():
+        step[0] += 1
+        if step[0] == 1:
+            clock[0] = 11.0
+            raise CurlError('again', CurlECode.AGAIN)
+        if step[0] == 2:
+            clock[0] = 12.0
+            return b'', SimpleNamespace(flags=CurlWsFlag.PONG, bytesleft=0)
+        if step[0] == 3:
+            clock[0] = 25.0
+            return b'hello', SimpleNamespace(flags=CurlWsFlag.BINARY, bytesleft=0)
+        raise AssertionError('unexpected step')
+
+    ws.recv_fragment = fake_recv_fragment
+    data, _ = ws.recv()
+    assert data == b'hello'
+    assert pings == [(b'', CurlWsFlag.PING)]
+
+

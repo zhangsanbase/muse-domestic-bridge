@@ -12,12 +12,39 @@ import threading
 import time
 from urllib.parse import urlencode
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import protocol as p
 from .config import Secrets
 from .files import MAX_FILE_BYTES, FileError, filename
 
 TYPING_TICKET_TTL = 4 * 3600.0
+
+_CDN_LOCAL = threading.local()
+
+
+def _get_cdn_session():
+    factory = requests.Session
+    cached = getattr(_CDN_LOCAL, 'session_pair', None)
+    if cached is not None and cached[1] is factory:
+        return cached[0]
+    session = factory()
+    session.trust_env = False
+    if hasattr(session, 'mount'):
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+        session.mount('https://', adapter)
+    _CDN_LOCAL.session_pair = (session, factory)
+    return session
+
+
+def _reset_cdn_session():
+    cached = getattr(_CDN_LOCAL, 'session_pair', None)
+    if cached is not None:
+        _CDN_LOCAL.session_pair = None
+        try:
+            cached[0].close()
+        except Exception:
+            pass
 
 
 class ChannelError(Exception):
@@ -153,8 +180,7 @@ class WeixinClient:
                 raise ChannelError('upload_url_missing')
             url = p.CDN + '/upload?' + urlencode({'encrypted_query_param': result['upload_param'], 'filekey': filekey})
         p.checked_url(url, cdn=True)
-        session = requests.Session()
-        session.trust_env = False
+        session = _get_cdn_session()
         try:
             with session.post(url, data=CipherReader(cipher), headers={'Content-Type': 'application/octet-stream'},
                     timeout=(30, 180), allow_redirects=False, stream=True) as response:
@@ -164,9 +190,8 @@ class WeixinClient:
                 if not param:
                     raise ChannelError('upload_receipt_missing', retryable=True)
         except requests.RequestException:
+            _reset_cdn_session()
             raise ChannelError('cdn_upload_network', retryable=True) from None
-        finally:
-            session.close()
         media={'encrypt_query_param':param,'aes_key':base64.b64encode(key.hex().encode()).decode(),'encrypt_type':1}
         if image:
             return {'type':2,'image_item':{'media':media,'mid_size':len(cipher)}}
@@ -207,21 +232,19 @@ class WeixinClient:
                 raise FileError('download_reference_missing')
             url = p.CDN + '/download?' + urlencode({'encrypted_query_param': media['encrypt_query_param']})
         p.checked_url(url, cdn=True)
-        session = requests.Session()
-        session.trust_env = False
+        session = _get_cdn_session()
         try:
             with session.get(url, timeout=(10, 60), stream=True, allow_redirects=False) as response:
                 cipher = p.bounded_response(response, limit + 16)
             key = media.get('aes_key', '')
             plain = cipher if allow_plain and not key else p.decrypt(cipher, key)
         except requests.RequestException:
+            _reset_cdn_session()
             raise ChannelError('cdn_download_network', retryable=True) from None
         except p.ProbeError as error:
             raise ChannelError(error.kind, code=error.code, retryable=error.kind == 'http' and (error.code or 0) >= 500) from None
         except (ValueError, TypeError):
             raise FileError('invalid_encrypted_attachment') from None
-        finally:
-            session.close()
         if not plain or len(plain) > limit:
             raise FileError('file_too_large' if plain else 'empty_attachment')
         if size is not None and len(plain) != size:

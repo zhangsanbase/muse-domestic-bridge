@@ -52,9 +52,12 @@ LOGGER = logging.getLogger(__name__)
 CONNECT_TIMEOUT = 20.0
 CALL_TIMEOUT = 30.0
 RECEIVE_TIMEOUT = 45.0
+WS_PING_INTERVAL = 25.0
 HISTORY_POLL_SECONDS = 15.0
 HISTORY_POLL_LIVE_SECONDS = 90.0
 HISTORY_POLL_LIVE_LIMIT = 100
+HISTORY_CATCHUP_DELAY = 1.5
+HISTORY_CATCHUP_LIMIT = 20
 HISTORY_WINDOW = 500
 VM_ID_CACHE_TTL = 900.0
 ACCESS_TOKEN_CACHE_TTL = 300.0
@@ -62,6 +65,8 @@ WAKE_RETRY_DELAYS = (2.0, 4.0, 6.0, 8.0, None)
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_TEXT_BYTES = 1024 * 1024
+
+_CATCHUP_HINT = object()
 
 
 class MuseError(RuntimeError):
@@ -167,7 +172,10 @@ class _BoundedWebSocket(WebSocket):
 
     def recv(self, *, timeout: float | None = None) -> tuple[bytes, int]:
         default_timeout = RECEIVE_TIMEOUT if timeout is None else timeout
-        deadline = self.deadline or (time.monotonic() + default_timeout)
+        idle_stream = self.deadline is None and timeout is None
+        now = time.monotonic()
+        deadline = self.deadline or (now + default_timeout)
+        next_ping = now + WS_PING_INTERVAL
         descriptor = self.curl.getinfo(CurlInfo.ACTIVESOCKET)
         chunks: list[bytes] = []
         total = 0
@@ -178,11 +186,23 @@ class _BoundedWebSocket(WebSocket):
             except CurlError as error:
                 if error.code != CurlECode.AGAIN:
                     raise
+                now = time.monotonic()
+                if idle_stream and not chunks and now >= next_ping:
+                    try:
+                        self.curl.ws_send(b"", CurlWsFlag.PING)
+                    except CurlError as ping_error:
+                        if ping_error.code != CurlECode.AGAIN:
+                            raise
+                    next_ping = now + WS_PING_INTERVAL
                 select([descriptor], [], [], min(0.25, max(0.0, deadline - time.monotonic())))
                 continue
             if frame.flags & CurlWsFlag.CLOSE:
                 raise ConnectionError("Muse websocket closed")
             if frame.flags & (CurlWsFlag.PING | CurlWsFlag.PONG):
+                if idle_stream:
+                    now = time.monotonic()
+                    deadline = now + default_timeout
+                    next_ping = now + WS_PING_INTERVAL
                 continue
             total += len(chunk)
             if total > MAX_FRAME_BYTES:
@@ -406,7 +426,13 @@ def _normalized_file(event: dict, *, source: str) -> dict | None:
     payload = event.get('payload')
     if not isinstance(payload, dict) or payload.get('kind') != 'file':
         return None
-    if payload.get('is_thread', event.get('is_thread')) is True or payload.get('role') != 'assistant':
+    if payload.get('is_thread', event.get('is_thread')) is True:
+        return None
+    role = payload.get('role')
+    if source == 'live':
+        if role not in (None, '', 'assistant'):
+            return None
+    elif role != 'assistant':
         return None
     data = payload.get('data')
     file = data.get('file') if isinstance(data, dict) else None
@@ -807,8 +833,19 @@ class MainChatClient:
                         continue
                     name = event.get("event")
                     if name == 'delta.presentation':
-                        for row in _normalized_presentations(event, source='live'):
-                            put(row)
+                        rows = _normalized_presentations(event, source='live')
+                        if rows:
+                            for row in rows:
+                                put(row)
+                        else:
+                            LOGGER.info(
+                                "muse_live_presentation_deferred kind=%s has_mid=%s has_seq=%s has_role=%s",
+                                payload.get("kind"),
+                                bool(payload.get("message_id") or event.get("message_id") or payload.get("id")),
+                                bool(_integer(event.get("seq")) or _integer(payload.get("seq")) or _integer(payload.get("message_seq"))),
+                                payload.get("role") is not None,
+                            )
+                            put(_CATCHUP_HINT)
                         continue
                     if name not in ("delta.text_append", "delta.message_done", "message.assistant"):
                         continue
@@ -859,7 +896,13 @@ class MainChatClient:
         seen: OrderedDict[tuple[Any, ...], None] = OrderedDict()
         next_connect = next_poll = 0.0
         need_full_history = True
+        catchup_at: float | None = None
         backoff = 1.0
+
+        def schedule_catchup(delay: float = HISTORY_CATCHUP_DELAY) -> None:
+            nonlocal catchup_at
+            due = time.monotonic() + delay
+            catchup_at = due if catchup_at is None else min(catchup_at, due)
 
         def emit(row: dict) -> None:
             if row["role"] != "assistant":
@@ -916,16 +959,30 @@ class MainChatClient:
                     need_full_history = True
                     next_connect = time.monotonic() + backoff
                     backoff = min(30.0, backoff * 2)
+                elif item is _CATCHUP_HINT:
+                    backoff = 1.0
+                    schedule_catchup(0.5)
                 elif isinstance(item, dict):
                     emit(item)
                     backoff = 1.0
-                if not stop_event.is_set() and time.monotonic() >= next_poll:
+                    if item.get("source") == "live" and item.get("kind") != "file":
+                        schedule_catchup(HISTORY_CATCHUP_DELAY)
+                now = time.monotonic()
+                catchup_due = catchup_at is not None and now >= catchup_at
+                if not stop_event.is_set() and (now >= next_poll or catchup_due):
                     stream_healthy = reader is not None and reader.is_alive()
-                    poll_limit = HISTORY_WINDOW if (need_full_history or not stream_healthy) else HISTORY_POLL_LIVE_LIMIT
+                    if need_full_history or not stream_healthy:
+                        poll_limit = HISTORY_WINDOW
+                    elif catchup_due and now < next_poll:
+                        poll_limit = HISTORY_CATCHUP_LIMIT
+                    else:
+                        poll_limit = HISTORY_POLL_LIVE_LIMIT
                     try:
                         for row in self._history(0, poll_limit, stop_event):
                             emit(row)
                         need_full_history = False
+                        if catchup_due:
+                            catchup_at = None
                     except _Cancelled:
                         break
                     except AuthExpired:
