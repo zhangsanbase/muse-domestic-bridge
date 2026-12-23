@@ -37,6 +37,10 @@ APPROVALS_FAST_INTERVAL = 5.0
 APPROVALS_IDLE_INTERVAL = 30.0
 APPROVALS_FAST_WINDOW_SECONDS = 180.0
 APPROVALS_UNSUPPORTED_RETRY_SECONDS = 1800.0
+SESSION_POLL_FAST_INTERVAL = 2.5
+SESSION_POLL_IDLE_INTERVAL = 15.0
+SESSION_FAST_WINDOW_SECONDS = 180.0
+SESSION_POLL_LIMIT = 30
 
 
 def _format_age(ts: float | None) -> str:
@@ -63,9 +67,13 @@ class WeixinBridge(Bridge):
         self._wake_in_flight = False
         self._ext_cmd_sem = threading.Semaphore(4)
         self._approval_cmd_sem = threading.Semaphore(2)
+        self._session_cmd_sem = threading.Semaphore(2)
         self._approvals_sync_lock = threading.Lock()
         self._approvals_wake = threading.Event()
         self._approvals_fast_until = 0.0
+        self._session_sync_lock = threading.Lock()
+        self._session_wake = threading.Event()
+        self._session_fast_until = 0.0
         self.health['approvals'] = 'starting'
         self.health['approvals_pending'] = 0
         self.secrets = Secrets(config.secrets_file)
@@ -168,7 +176,11 @@ class WeixinBridge(Bridge):
     def _format_help(self) -> str:
         lines = [
             '【Muse 微信桥指令】',
-            '• /status — 查看连接与队列状态',
+            '• /status — 查看连接、当前会话与队列状态',
+            '• /stop — 立即中止 Muse 当前正在生成的回复',
+            '• /sessions — 查看 Muse 会话列表',
+            '• /new [标题] — 新建并切换到独立侧边会话',
+            '• /switch <编号|关键词> — 切换会话（/main 切回主聊天，/rename 改标题）',
             '• /approve — 查看或处理 Muse 待审批弹窗（单条待审批时直接回数字 1/2/3 即可）',
             '• /pick — 查看或选择 Muse 对话选项卡片（直接回数字也可选择）',
             '• /notify — 查看或开关外部直推（/notify on|off [来源]）',
@@ -516,9 +528,271 @@ class WeixinBridge(Bridge):
 
         threading.Thread(target=_run, name='muse-approval-cmd', daemon=True).start()
 
+    def wake_session_poll(self, session_id: str | None = None, *, fast: bool = True) -> None:
+        active_sid = self.state.active_session().get('session_id') if hasattr(self.state, 'active_session') else None
+        if not active_sid:
+            return
+        if session_id is not None and session_id != active_sid:
+            return
+        if fast:
+            self._session_fast_until = max(
+                self._session_fast_until,
+                time.monotonic() + SESSION_FAST_WINDOW_SECONDS,
+            )
+        self._session_wake.set()
+
+    def _poll_side_session_once(self) -> bool:
+        with self._session_sync_lock:
+            sess = self.state.active_session() if hasattr(self.state, 'active_session') else {'session_id': None}
+            sid = sess.get('session_id')
+            if not sid:
+                return False
+            baseline = self.state.session_baseline(sid) if hasattr(self.state, 'session_baseline') else 0
+            rows = self.muse.history(after_seq=baseline, limit=SESSION_POLL_LIMIT, session_id=sid)
+            for row in rows:
+                if row.get('role') == 'assistant' and row.get('completed'):
+                    self.receive_muse(row)
+            return True
+
+    def _session_watch_loop(self) -> None:
+        failures = 0
+        while not self.stop_event.is_set():
+            if not self.baseline_ready.wait(1):
+                continue
+            if not self.state.owner():
+                self.stop_event.wait(1)
+                continue
+            sess = self.state.active_session() if hasattr(self.state, 'active_session') else {'session_id': None}
+            sid = sess.get('session_id')
+            if not sid:
+                failures = 0
+                self._session_wake.wait(5.0)
+                self._session_wake.clear()
+                continue
+            try:
+                self._poll_side_session_once()
+                failures = 0
+                wait_for = (
+                    SESSION_POLL_FAST_INTERVAL
+                    if time.monotonic() < self._session_fast_until
+                    else SESSION_POLL_IDLE_INTERVAL
+                )
+            except AuthExpired:
+                self.authentication_failed()
+                wait_for = 60.0
+            except MuseError as error:
+                if error.http_status == 404:
+                    self.state.set_active_session(None, '主聊天')
+                    self._stop_typing()
+                    self.notify_owner(
+                        'session-gone:' + sid,
+                        f'侧边会话「{sess.get("title", "未命名会话")}」已不存在，已自动切回 Muse 主聊天。',
+                    )
+                    failures = 0
+                    continue
+                failures += 1
+                LOG.warning('muse_side_session_poll_failed code=%s status=%s', error.code, error.http_status)
+                wait_for = min(60.0, 5.0 * 2 ** min(failures - 1, 3))
+            except Exception as error:
+                failures += 1
+                LOG.warning('muse_side_session_poll_failed type=%s', type(error).__name__)
+                wait_for = min(60.0, 5.0 * 2 ** min(failures - 1, 3))
+            if self.stop_event.is_set():
+                break
+            self._session_wake.wait(wait_for)
+            self._session_wake.clear()
+
+    def _format_sessions_list(self, rows: list[dict], active_sid: str | None) -> str:
+        cached = self.state.cache_session_list(rows) if hasattr(self.state, 'cache_session_list') else []
+        main_mark = ' 👈 当前' if active_sid is None else ''
+        lines = ['【Muse 会话列表】', f'0. 主聊天{main_mark}']
+        shown = cached[:15]
+        for item in shown:
+            mark = ' 👈 当前' if active_sid == item['session_id'] else ''
+            pin = '📌 ' if item.get('pinned') else ''
+            lines.append(f'{item["index"]}. {pin}{item["title"]}{mark}')
+        if len(cached) > len(shown):
+            lines.append(f'… 共 {len(cached)} 个侧边会话（已显示最近 {len(shown)} 个）')
+        lines.append('切换：/switch 1｜新建：/new 标题｜回主聊天：/main')
+        return '\n'.join(lines)
+
+    def _resolve_session_target(self, target: str) -> tuple[dict | None, str | None]:
+        clean = target.strip().lstrip('#')
+        if not clean:
+            return (None, 'empty')
+        cached = self.state.cached_session_list() if hasattr(self.state, 'cached_session_list') else []
+        if not cached and hasattr(self.muse, 'list_sessions'):
+            rows = self.muse.list_sessions(stop_event=self.stop_event)
+            cached = self.state.cache_session_list(rows)
+        if clean.isdecimal():
+            idx = int(clean)
+            matched = next((item for item in cached if item.get('index') == idx), None)
+            if matched is None and hasattr(self.muse, 'list_sessions'):
+                rows = self.muse.list_sessions(stop_event=self.stop_event)
+                cached = self.state.cache_session_list(rows)
+                matched = next((item for item in cached if item.get('index') == idx), None)
+            return (matched, None if matched else 'not_found')
+
+        # Refresh live list for keyword or session_id matching
+        if hasattr(self.muse, 'list_sessions'):
+            rows = self.muse.list_sessions(stop_event=self.stop_event)
+            cached = self.state.cache_session_list(rows)
+        for item in cached:
+            if item['session_id'] == clean:
+                return (item, None)
+        low = clean.lower()
+        if len(low) >= 4:
+            id_matches = [item for item in cached if item['session_id'].lower().startswith(low)]
+            if len(id_matches) == 1:
+                return (id_matches[0], None)
+            if len(id_matches) > 1:
+                return (None, 'ambiguous')
+        title_matches = [item for item in cached if low in item['title'].lower()]
+        if len(title_matches) == 1:
+            return (title_matches[0], None)
+        if len(title_matches) > 1:
+            return (None, 'ambiguous')
+        return (None, 'not_found')
+
+    def _handle_session_command(self, cmd: str, args: str, key: str, chat_id: str) -> None:
+        if cmd == 'main':
+            prev = self.state.active_session() if hasattr(self.state, 'active_session') else {'session_id': None}
+            self.state.set_active_session(None, '主聊天')
+            self._stop_typing()
+            self._session_wake.set()
+            reply = '已切回 Muse 主聊天。' if prev.get('session_id') else '当前已在 Muse 主聊天。'
+            self.state.queue_text('session:' + key, chat_id, reply)
+            return
+
+        if not self._session_cmd_sem.acquire(blocking=False):
+            self.state.queue_text('session-busy:' + key, chat_id, '上一条会话指令仍在处理中，请稍候。')
+            return
+
+        def _reply(text: str) -> None:
+            chunks = split_weixin_text(text, self.config.outbound_chunk_chars)
+            self.state.queue_text_chunks('session:' + key, chat_id, chunks, source='muse-session')
+
+        def _run() -> None:
+            try:
+                if cmd == 'stop':
+                    if not hasattr(self.muse, 'cancel_chat'):
+                        _reply('当前版本不支持停止指令。')
+                        return
+                    sess = self.state.active_session() if hasattr(self.state, 'active_session') else {'session_id': None, 'title': '主聊天'}
+                    sid = sess.get('session_id')
+                    self._stop_typing()
+                    res = self.muse.cancel_chat(session_id=sid, stop_event=self.stop_event)
+                    label = f'会话「{sess["title"]}」' if sid else '主聊天'
+                    if res.get('cancelled'):
+                        LOG.info('weixin_chat_cancelled scoped=%s', bool(sid))
+                        _reply(f'已停止 {label} 中正在生成的 Muse 回复。')
+                    else:
+                        _reply(f'{label} 当前没有正在生成的 Muse 回复。')
+                    return
+
+                if cmd == 'sessions':
+                    if not hasattr(self.muse, 'list_sessions'):
+                        _reply('当前版本不支持会话列表。')
+                        return
+                    rows = self.muse.list_sessions(stop_event=self.stop_event)
+                    active_sid = self.state.active_session().get('session_id')
+                    _reply(self._format_sessions_list(rows, active_sid))
+                    return
+
+                if cmd == 'new':
+                    if not hasattr(self.muse, 'start_session'):
+                        _reply('当前版本不支持新建会话。')
+                        return
+                    title = args.strip()[:120] if args.strip() else None
+                    created = self.muse.start_session(title=title, stop_event=self.stop_event)
+                    sid = created['session_id']
+                    final_title = created.get('title') or '新会话'
+                    self.state.set_active_session(sid, final_title, baseline_seq=0)
+                    self._stop_typing()
+                    self.wake_session_poll(fast=False)
+                    LOG.info('weixin_session_created renamed=%s', bool(created.get('renamed')))
+                    _reply(f'已新建并切换到会话「{final_title}」。\n现在发送的消息会进入该独立会话，发 /main 可随时切回主聊天。')
+                    return
+
+                if cmd == 'switch':
+                    target = args.strip()
+                    if not target:
+                        _reply('用法：/switch <编号或关键词>（先发 /sessions 查看编号，或发 /main 切回主聊天）。')
+                        return
+                    if target.lstrip('#').lower() in ('0', 'main', '主聊天', '主会话'):
+                        self.state.set_active_session(None, '主聊天')
+                        self._stop_typing()
+                        self._session_wake.set()
+                        _reply('已切回 Muse 主聊天。')
+                        return
+                    matched, err = self._resolve_session_target(target)
+                    if err == 'ambiguous':
+                        _reply(f'匹配到多个包含「{target}」的会话，请先发 /sessions 后用编号切换（如 /switch 1）。')
+                        return
+                    if err or not matched:
+                        _reply(f'未找到会话「{target}」，请先发 /sessions 查看当前会话列表。')
+                        return
+                    sid = matched['session_id']
+                    title = matched['title']
+                    baseline = 0
+                    preview_line = ''
+                    if hasattr(self.muse, 'history'):
+                        recent = self.muse.history(after_seq=0, limit=10, session_id=sid)
+                        baseline = max((int(r.get('seq') or 0) for r in recent), default=0)
+                        last_msg = next((r for r in reversed(recent) if isinstance(r.get('text'), str) and r['text'].strip()), None)
+                        if last_msg:
+                            snippet = ' '.join(last_msg['text'].strip().split())
+                            if len(snippet) > 80:
+                                snippet = snippet[:79] + '…'
+                            if self._filter_enabled() and self.content_filter.matches(snippet):
+                                snippet = self.content_filter.notice
+                            who = 'Muse' if last_msg.get('role') == 'assistant' else '你'
+                            preview_line = f'\n最近一条（{who}）：{snippet}'
+                    self.state.set_active_session(sid, title, baseline_seq=baseline)
+                    self._stop_typing()
+                    self.wake_session_poll(fast=False)
+                    LOG.info('weixin_session_switched')
+                    _reply(f'已切换到会话「{title}」。{preview_line}\n现在发送的消息会进入该会话，发 /main 可随时切回主聊天。')
+                    return
+
+                if cmd == 'rename':
+                    new_title = args.strip()[:120]
+                    if not new_title:
+                        _reply('用法：/rename <新标题>（仅支持重命名当前所在的侧边会话）。')
+                        return
+                    sess = self.state.active_session()
+                    sid = sess.get('session_id')
+                    if not sid:
+                        _reply('主聊天不支持重命名，请先用 /switch 或 /new 切换到侧边会话。')
+                        return
+                    if not hasattr(self.muse, 'rename_session'):
+                        _reply('当前版本不支持重命名会话。')
+                        return
+                    self.muse.rename_session(sid, new_title, stop_event=self.stop_event)
+                    self.state.set_active_session(sid, new_title)
+                    _reply(f'当前会话已重命名为「{new_title}」。')
+                    return
+            except AuthExpired:
+                self.authentication_failed()
+                _reply('Muse 登录信息已失效，无法执行该操作，需要更新 Cookie。')
+            except MuseError as error:
+                if error.http_status == 404 and cmd in ('switch', 'rename'):
+                    _reply('目标会话已不存在，请发 /sessions 刷新列表。')
+                else:
+                    LOG.warning('weixin_session_cmd_failed cmd=%s code=%s status=%s', cmd, error.code, error.http_status)
+                    _reply(f'执行 /{cmd} 时遇到服务异常，请稍后重试。')
+            except Exception as error:
+                LOG.warning('weixin_session_cmd_failed cmd=%s type=%s', cmd, type(error).__name__)
+                _reply(f'执行 /{cmd} 时遇到异常，请稍后重试。')
+            finally:
+                self._session_cmd_sem.release()
+
+        threading.Thread(target=_run, name=f'muse-session-{cmd}', daemon=True).start()
+
     def on_incoming_start(self, row: dict) -> None:
         self._start_typing()
         self.wake_approvals_poll(fast=True)
+        self.wake_session_poll(fast=True)
 
     def on_incoming_failed(self, row: dict) -> None:
         self._stop_typing()
@@ -533,10 +807,22 @@ class WeixinBridge(Bridge):
             self.state.update_option_widget_state(widget_id, selected_text, version)
 
     def receive_muse(self, event: dict) -> None:
-        if event.get("is_thread") is True or event.get("role") != "assistant" or not event.get("completed"):
+        is_scoped = bool(event.get("session_scoped"))
+        if (event.get("is_thread") is True and not is_scoped) or event.get("role") != "assistant" or not event.get("completed"):
             return
+        active_sid = self.state.active_session().get('session_id') if hasattr(self.state, 'active_session') else None
+        if is_scoped:
+            if not active_sid or event.get('session_id') != active_sid:
+                return
+            is_for_active = True
+            from_main_while_in_side = False
+        else:
+            is_for_active = active_sid is None
+            from_main_while_in_side = active_sid is not None
+
         if event.get('kind') == 'file' and isinstance(event.get('file'), dict):
-            self._stop_typing()
+            if is_for_active:
+                self._stop_typing()
             with self.health_lock:
                 self.health["last_muse_event_at"] = time.time()
             self.state.record_muse(event, [])
@@ -546,7 +832,8 @@ class WeixinBridge(Bridge):
         widgets = event.get("widgets") if isinstance(event.get("widgets"), list) else []
         if not text and not widgets:
             return
-        self._stop_typing()
+        if is_for_active:
+            self._stop_typing()
         with self.health_lock:
             self.health["last_muse_event_at"] = time.time()
         formatted = (
@@ -559,15 +846,17 @@ class WeixinBridge(Bridge):
         if self._filter_enabled() and self.content_filter.matches(raw_check):
             LOG.info("weixin_outbound_filtered")
             recorded = self.state.record_muse(event, [self.content_filter.notice])
-            if recorded and hasattr(self.state, 'clear_active_option_widget'):
+            if recorded and is_for_active and hasattr(self.state, 'clear_active_option_widget'):
                 self.state.clear_active_option_widget()
             return
         combined = f"{formatted}\n\n{suffix}" if (formatted and suffix) else (formatted or suffix)
         if not combined:
             return
+        if from_main_while_in_side:
+            combined = f'【主聊天】\n{combined}'
         chunks = split_weixin_text(combined, self.config.outbound_chunk_chars)
         recorded = self.state.record_muse(event, chunks)
-        if recorded:
+        if recorded and is_for_active:
             if primary_widget is not None and hasattr(self.state, 'set_active_option_widget'):
                 self.state.set_active_option_widget(primary_widget, message_id=event.get('message_id'))
                 LOG.info('weixin_option_widget_registered options=%d', len(primary_widget.get('options') or ()))
@@ -606,9 +895,12 @@ class WeixinBridge(Bridge):
             approval_label = f'待处理 {approvals_pending} 项（发 /approve 查看）'
         else:
             approval_label = '监听中（无待审批）'
+        sess = self.state.active_session() if hasattr(self.state, 'active_session') else {'session_id': None, 'title': '主聊天'}
+        session_label = f'{sess["title"]}（发 /main 切回主聊天）' if sess.get('session_id') else '主聊天'
         return (
             f'【Muse 微信桥状态】\n'
             f'• Muse 连接：{muse_status}\n'
+            f'• 当前会话：{session_label}\n'
             f'• 微信通道：{weixin_status}\n'
             f'• 审批弹窗：{approval_label}\n'
             f'• 内容过滤：{filter_label}\n'
@@ -742,6 +1034,7 @@ class WeixinBridge(Bridge):
                     help_provider=self._format_help,
                     on_command=self._handle_command,
                     on_approval_command=self._handle_approval_command,
+                    on_session_command=self._handle_session_command,
                     external_commands=commands.keys(),
                     on_external_command=self._handle_external_command,
                 )
@@ -897,8 +1190,12 @@ class WeixinBridge(Bridge):
             self.muse.on_approval_hint = self.wake_approvals_poll
         if self.muse is not None and hasattr(self.muse, 'on_widget_state_updated'):
             self.muse.on_widget_state_updated = self._on_widget_state_updated
+        if self.muse is not None and hasattr(self.muse, 'on_session_hint'):
+            self.muse.on_session_hint = self.wake_session_poll
         super().start()
         worker_specs = [('weixin-poll', self._poll), ('weixin-typing', self._typing_loop)]
+        if hasattr(self.muse, 'history'):
+            worker_specs.append(('muse-session-watch', self._session_watch_loop))
         if getattr(self.config, 'approvals_enabled', True) and hasattr(self.muse, 'list_approvals'):
             worker_specs.append(('muse-approvals', self._approvals_loop))
         else:
@@ -925,6 +1222,7 @@ class WeixinBridge(Bridge):
     def stop(self):
         self._typing_wake.set()
         self._approvals_wake.set()
+        self._session_wake.set()
         if self.notify_server is not None:
             self.notify_server.shutdown()
             self.notify_server = None

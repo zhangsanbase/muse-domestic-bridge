@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.0b7
+
+新增微信端停止生成指令与 Muse 多会话切换支持：
+
+- **停止正在生成的回复（`/stop` / `/cancel`）**：接入 Muse `chat.cancel`，微信端发送 `/stop` 即可立即中止当前所在会话（主聊天或侧边会话）中正在生成的 Muse 回复并结束「正在输入中…」状态。
+- **多会话管理与切换（`/session`、`/sessions`、`/new`、`/switch`、`/main`、`/rename`）**：
+  - 接入 `sessions.list`、`session.start`、`session.rename` 及带 `session_id` 的 `chat.stream` / `chat.history`，支持查看未归档会话列表、新建独立持久化侧边会话、按编号或标题关键词切换、重命名以及随时 `/main` 切回主聊天；支持 `/session` 单数别名及 `/session <编号>` 快捷切换。
+  - 在侧边会话期间，文字、语音、图片、文件和选项回复自动投递至当前会话，后台结合 `sessions.updated` 实时唤醒与 2.5 秒自适应轮询同步回复；切换时自动记录会话基线 `seq` 不倒灌旧消息并显示最近一条预览。
+  - 主聊天主动提醒/定时任务在侧边会话期间仍照常送达并自动标记 `【主聊天】` 前缀（不误关侧边会话输入态）；若侧边会话已在其他端删除（404），自动切回主聊天并通知。
+- **离线单测与文档**：新增 `tests/weixin/test_sessions_and_stop.py`（微信与公共测试共 127 项通过），更新 `docs/weixin.md`、`/status` 与 `/help`。
+
 ## 0.1.0b6
 
 新增微信端 Muse 审批弹窗同步与对话选项/互动卡片双向支持：

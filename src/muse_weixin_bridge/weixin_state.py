@@ -166,6 +166,7 @@ class WeixinState(State):
         help_provider=None,
         on_command=None,
         on_approval_command=None,
+        on_session_command=None,
         external_commands=None,
         on_external_command=None,
     ):
@@ -184,6 +185,7 @@ class WeixinState(State):
                 return
         pending_commands: list[tuple[str, str, str]] = []
         pending_approval_commands: list[tuple[str, str, str]] = []
+        pending_session_commands: list[tuple[str, str, str, str]] = []
         pending_external_commands: list[tuple[str, str, str, str]] = []
         with self.lock, self.db:
             if self.owner() != {'open_id': user_id, 'chat_id': user_id}:
@@ -282,6 +284,37 @@ class WeixinState(State):
                                 pending_commands.append(('wake', key, user_id))
                             else:
                                 self._queue_text('wake:' + key, user_id, '正在尝试唤醒 Muse VM。')
+                            continue
+                        if cmd in ('/stop', '/cancel'):
+                            if callable(on_session_command):
+                                pending_session_commands.append(('stop', '', key, user_id))
+                            else:
+                                self._queue_text('stop:' + key, user_id, '当前未启用停止指令。')
+                            continue
+                        if cmd == '/main':
+                            if callable(on_session_command):
+                                pending_session_commands.append(('main', '', key, user_id))
+                            else:
+                                prev = self.active_session()
+                                self._set_active_session_locked(None, '主聊天')
+                                reply = '已切回 Muse 主聊天。' if prev.get('session_id') else '当前已在 Muse 主聊天。'
+                                self._queue_text('session:' + key, user_id, reply)
+                            continue
+                        if (cmd in ('/session', '/sessions', '/chats', '/new', '/switch', '/chat', '/rename')
+                                or any(cmd.startswith(prefix + ' ') for prefix in ('/session', '/sessions', '/chats', '/new', '/switch', '/chat', '/rename'))):
+                            parts = cmd[1:].split(None, 1)
+                            raw_scmd = parts[0].lower()
+                            scmd_args = parts[1].strip() if len(parts) > 1 else ''
+                            if raw_scmd in ('session', 'sessions', 'chats'):
+                                scmd = 'switch' if scmd_args else 'sessions'
+                            elif raw_scmd == 'chat':
+                                scmd = 'switch' if scmd_args else 'sessions'
+                            else:
+                                scmd = raw_scmd
+                            if callable(on_session_command):
+                                pending_session_commands.append((scmd, scmd_args, key, user_id))
+                            else:
+                                self._queue_text('session:' + key, user_id, '当前未启用多会话功能。')
                             continue
                         if (cmd in ('/approve', '/approvals')
                                 or cmd.startswith('/approve ')
@@ -394,6 +427,11 @@ class WeixinState(State):
         for cmd_args, key, chat_id in pending_approval_commands:
             try:
                 on_approval_command(cmd_args, key, chat_id)
+            except Exception:
+                pass
+        for scmd, scmd_args, key, chat_id in pending_session_commands:
+            try:
+                on_session_command(scmd, scmd_args, key, chat_id)
             except Exception:
                 pass
         for cmd_name, cmd_args, key, chat_id in pending_external_commands:
@@ -689,6 +727,92 @@ class WeixinState(State):
         self._put('muse_option_widget', None)
         return label
 
+    def _active_session_locked(self) -> dict:
+        raw = self.get('muse_session')
+        if not isinstance(raw, dict):
+            return {'session_id': None, 'title': '主聊天'}
+        sid = raw.get('session_id')
+        if not isinstance(sid, str) or not sid.strip():
+            return {'session_id': None, 'title': '主聊天'}
+        title = raw.get('title')
+        clean_title = title.strip() if isinstance(title, str) and title.strip() else '未命名会话'
+        return {'session_id': sid.strip(), 'title': clean_title}
+
+    def active_session(self) -> dict:
+        with self.lock:
+            return self._active_session_locked()
+
+    def _set_active_session_locked(
+        self,
+        session_id: str | None,
+        title: str | None = None,
+        *,
+        baseline_seq: int | None = None,
+    ) -> dict:
+        if isinstance(session_id, str) and session_id.strip():
+            sid = session_id.strip()
+            clean_title = title.strip()[:120] if isinstance(title, str) and title.strip() else '未命名会话'
+            record = {'session_id': sid, 'title': clean_title}
+            if baseline_seq is not None and isinstance(baseline_seq, int) and baseline_seq >= 0:
+                raw_baselines = self.get('muse_session_baselines')
+                baselines = dict(raw_baselines) if isinstance(raw_baselines, dict) else {}
+                prior = baselines.get(sid)
+                baselines[sid] = max(prior, baseline_seq) if isinstance(prior, int) else baseline_seq
+                if len(baselines) > 128:
+                    for old_key in list(baselines.keys())[:-128]:
+                        if old_key != sid:
+                            baselines.pop(old_key, None)
+                self._put('muse_session_baselines', baselines)
+        else:
+            record = {'session_id': None, 'title': '主聊天'}
+        self._put('muse_session', record)
+        self._put('muse_option_widget', None)
+        return record
+
+    def set_active_session(
+        self,
+        session_id: str | None,
+        title: str | None = None,
+        *,
+        baseline_seq: int | None = None,
+    ) -> dict:
+        with self.lock, self.db:
+            return self._set_active_session_locked(session_id, title, baseline_seq=baseline_seq)
+
+    def session_baseline(self, session_id: str) -> int:
+        with self.lock:
+            baselines = self.get('muse_session_baselines')
+            if isinstance(baselines, dict) and isinstance(baselines.get(session_id), int):
+                return baselines[session_id]
+            return 0
+
+    def cache_session_list(self, rows: list[dict]) -> list[dict]:
+        side_rows: list[dict] = []
+        idx = 1
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sid = row.get('session_id')
+            if not isinstance(sid, str) or not sid:
+                continue
+            side_rows.append({
+                'index': idx,
+                'session_id': sid,
+                'title': str(row.get('title') or '未命名会话'),
+                'pinned': bool(row.get('pinned')),
+            })
+            idx += 1
+            if idx > 30:
+                break
+        with self.lock, self.db:
+            self._put('muse_session_list', side_rows)
+        return side_rows
+
+    def cached_session_list(self) -> list[dict]:
+        with self.lock:
+            raw = self.get('muse_session_list')
+            return [r for r in raw if isinstance(r, dict) and isinstance(r.get('session_id'), str)] if isinstance(raw, list) else []
+
     def enqueue_notification(
         self,
         key: str,
@@ -755,9 +879,14 @@ class WeixinState(State):
 
     def _insert_incoming(self, key, user, text, kind, payload):
         import uuid
+        data = dict(payload) if isinstance(payload, dict) else {}
+        if 'session_id' not in data:
+            sid = self._active_session_locked().get('session_id')
+            if isinstance(sid, str) and sid:
+                data['session_id'] = sid
         self.db.execute("INSERT OR IGNORE INTO inbox(id,chat_id,text,request_id,created,kind,payload) VALUES (?,?,?,?,?,?,?)",
             (key, user, text, str(uuid.uuid5(uuid.NAMESPACE_URL, 'muse-weixin:' + key)),
-             self.clock(), kind, json.dumps(payload, ensure_ascii=False)))
+             self.clock(), kind, json.dumps(data, ensure_ascii=False)))
 
     def claim_outgoing(self):
         with self.lock, self.db:

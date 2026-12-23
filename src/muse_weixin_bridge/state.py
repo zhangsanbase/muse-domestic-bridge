@@ -188,11 +188,15 @@ class State:
             if not fresh:
                 return False
             owner = self.owner()
-            baseline = self.get("baseline_seq")
-            if event.get('kind') == 'file':
-                baseline = self.get('image_baseline_seq') if event.get('file', {}).get('media_kind') == 'image' else self.get('attachment_baseline_seq')
-            elif event.get('kind') == 'presentation':
-                baseline = self.get('presentation_baseline_seq')
+            if event.get("session_scoped") and isinstance(event.get("session_id"), str) and event["session_id"]:
+                baselines = self.get("muse_session_baselines") or {}
+                baseline = baselines.get(event["session_id"], 0) if isinstance(baselines, dict) else 0
+            else:
+                baseline = self.get("baseline_seq")
+                if event.get('kind') == 'file':
+                    baseline = self.get('image_baseline_seq') if event.get('file', {}).get('media_kind') == 'image' else self.get('attachment_baseline_seq')
+                elif event.get('kind') == 'presentation':
+                    baseline = self.get('presentation_baseline_seq')
             # Initial onboarding starts at the current conversation, not its old history.
             if not owner or baseline is None or (seq and seq <= baseline):
                 return False

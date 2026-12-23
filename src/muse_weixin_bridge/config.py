@@ -10,7 +10,11 @@ import stat
 from urllib.parse import urlparse
 
 
-RESERVED_COMMANDS = frozenset({"status", "help", "filter", "wake", "notify", "bind", "approve", "approvals", "pick"})
+RESERVED_COMMANDS = frozenset({
+    "status", "help", "filter", "wake", "notify", "bind",
+    "approve", "approvals", "pick",
+    "stop", "cancel", "session", "sessions", "chats", "new", "switch", "chat", "main", "rename",
+})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _COMMAND_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")

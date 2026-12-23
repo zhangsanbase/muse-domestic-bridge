@@ -149,7 +149,7 @@ def _card_text(payload: dict) -> str:
     return combined
 
 
-def extract_presentation_widget(event: dict, *, source: str) -> dict | None:
+def extract_presentation_widget(event: dict, *, source: str, allow_thread: bool = False) -> dict | None:
     """Normalize non-file/non-image delta.presentation events into bridge rows."""
     payload = event.get("payload")
     if not isinstance(payload, dict):
@@ -157,7 +157,7 @@ def extract_presentation_widget(event: dict, *, source: str) -> dict | None:
     kind = payload.get("kind")
     if kind in ("file", "image", "browser_task", None, ""):
         return None
-    if payload.get("is_thread", event.get("is_thread")) is True:
+    if not allow_thread and payload.get("is_thread", event.get("is_thread")) is True:
         return None
     role = payload.get("role")
     if source == "live":

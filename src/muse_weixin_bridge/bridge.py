@@ -93,7 +93,7 @@ class Bridge:
         self.state.enqueue_incoming(message_id, chat, text)
 
     def receive_muse(self, event: dict) -> None:
-        if event.get("is_thread") is True or event.get("role") != "assistant" or not event.get("completed"):
+        if (event.get("is_thread") is True and not event.get("session_scoped")) or event.get("role") != "assistant" or not event.get("completed"):
             return
         text = event.get("text")
         if event.get('kind') == 'file' and isinstance(event.get('file'), dict):
@@ -168,13 +168,17 @@ class Bridge:
             data = None
             try:
                 with self.file_transfer_lock if row['kind'] == 'file' else nullcontext():
+                    payload = json.loads(row['payload']) if row.get('payload') else {}
+                    session_id = payload.get('session_id') if isinstance(payload, dict) else None
+                    if not isinstance(session_id, str) or not session_id:
+                        session_id = None
+                    session_kwargs = {'session_id': session_id} if session_id else {}
                     if row['kind'] == 'file':
-                        payload = json.loads(row['payload'])
                         if payload.get('media_kind') == 'image':
                             refs = prepare_images(self, row, payload)
                             self.state.incoming_submitting(row['id'])
                             submitting = True
-                            answer = self.muse.send_image_references(refs, payload.get('caption', ''), row['request_id'])
+                            answer = self.muse.send_image_references(refs, payload.get('caption', ''), row['request_id'], **session_kwargs)
                         else:
                             size = payload.get('size')
                             if isinstance(size, int) and (size < 0 or size > MAX_FILE_BYTES):
@@ -195,22 +199,22 @@ class Bridge:
                             self.state.incoming_submitting(row['id'])
                             submitting = True
                             if item:
-                                answer = self.muse.send_file_reference(item, row['request_id'])
+                                answer = self.muse.send_file_reference(item, row['request_id'], **session_kwargs)
                             else:
-                                answer = self.muse.send_file(payload['filename'], mime_type, data, row['request_id'])
+                                answer = self.muse.send_file(payload['filename'], mime_type, data, row['request_id'], **session_kwargs)
                     elif row['kind'] == 'option':
-                        payload = json.loads(row['payload'])
                         if hasattr(self.muse, 'send_option_selection'):
                             answer = self.muse.send_option_selection(
                                 row['text'],
                                 payload,
                                 int(payload.get('option_index', 0)),
                                 row['request_id'],
+                                **session_kwargs,
                             )
                         else:
-                            answer = self.muse.send_text(row['text'], row['request_id'])
+                            answer = self.muse.send_text(row['text'], row['request_id'], **session_kwargs)
                     else:
-                        answer = self.muse.send_text(row["text"], row["request_id"])
+                        answer = self.muse.send_text(row["text"], row["request_id"], **session_kwargs)
                     if answer.get("status") != "accepted":
                         raise DeliveryUnknown("unconfirmed_ack", "send")
                     if row['kind'] == 'file' and payload.get('media_kind') == 'image':
@@ -237,7 +241,15 @@ class Bridge:
                 self.stop_event.wait(60)
                 # This error is only raised before a write; a later connection
                 # rereads the private credential file and may safely retry.
-            except DeliveryUnknown:
+            except DeliveryUnknown as error:
+                if error.http_status == 404 and session_id:
+                    self.state.incoming_result(row["id"], "failed", "session_not_found")
+                    if hasattr(self.state, "set_active_session") and self.state.active_session().get("session_id") == session_id:
+                        self.state.set_active_session(None, "主聊天")
+                    self.on_incoming_failed(row)
+                    self.notify_owner("session-gone:" + row["id"],
+                        "刚才发送的目标侧边会话已不存在，已自动切回 Muse 主聊天，请重新发送消息。")
+                    continue
                 self.state.incoming_result(row["id"], "unknown", "delivery_unknown")
                 self.on_incoming_failed(row)
                 self.notify_owner("unknown:" + row["id"],

@@ -77,6 +77,7 @@ MAX_TEXT_BYTES = 1024 * 1024
 _CATCHUP_HINT = object()
 _APPROVAL_HINT = object()
 _WIDGET_STATE_EVENT = "widget_state"
+_SESSION_UPDATE_EVENT = "session_update"
 
 
 class MuseError(RuntimeError):
@@ -402,13 +403,13 @@ def _identity(event: dict, payload: dict) -> tuple[str | None, int | None]:
 
 
 def _normalized(event: dict, *, source: str, text: str | None = None,
-                force_completed: bool = False) -> dict | None:
+                force_completed: bool = False, allow_thread: bool = False) -> dict | None:
     payload = event.get("payload")
     if not isinstance(payload, dict):
         return None
     # A main-chat subscription can carry other clients' status/snippets.
-    # Exclude only explicitly marked side-chat message events.
-    if payload.get("is_thread", event.get("is_thread")) is True:
+    # Exclude explicitly marked side-chat message events unless querying a side session.
+    if not allow_thread and payload.get("is_thread", event.get("is_thread")) is True:
         return None
     name = event.get("event_name") or event.get("event")
     role = "user" if name == "message.user" or payload.get("role") == "user" else "assistant"
@@ -446,11 +447,11 @@ def _normalized(event: dict, *, source: str, text: str | None = None,
     return result
 
 
-def _normalized_file(event: dict, *, source: str) -> dict | None:
+def _normalized_file(event: dict, *, source: str, allow_thread: bool = False) -> dict | None:
     payload = event.get('payload')
     if not isinstance(payload, dict) or payload.get('kind') != 'file':
         return None
-    if payload.get('is_thread', event.get('is_thread')) is True:
+    if not allow_thread and payload.get('is_thread', event.get('is_thread')) is True:
         return None
     role = payload.get('role')
     if source == 'live':
@@ -478,15 +479,15 @@ def _normalized_file(event: dict, *, source: str) -> dict | None:
                     'size':_integer(file.get('byte_len'))})
 
 
-def _normalized_presentations(event: dict, *, source: str) -> list[dict]:
+def _normalized_presentations(event: dict, *, source: str, allow_thread: bool = False) -> list[dict]:
     payload = event.get('payload')
     if not isinstance(payload, dict):
         return []
     if payload.get('kind') != 'image':
-        row = _normalized_file(event, source=source)
+        row = _normalized_file(event, source=source, allow_thread=allow_thread)
         if row is not None:
             return [row]
-        pres = extract_presentation_widget(event, source=source)
+        pres = extract_presentation_widget(event, source=source, allow_thread=allow_thread)
         return [pres] if pres is not None else []
     data = payload.get('data')
     images = data.get('images') if isinstance(data, dict) else None
@@ -497,7 +498,7 @@ def _normalized_presentations(event: dict, *, source: str) -> list[dict]:
         if not isinstance(image, dict):
             continue
         proxy = dict(event, payload=dict(payload, kind='file', data={'file': image}))
-        row = _normalized_file(proxy, source=source)
+        row = _normalized_file(proxy, source=source, allow_thread=allow_thread)
         if row is not None:
             row['event_id'] = 'image:' + row['message_id'] + ':' + payload['id'] + ':' + str(index)
             row['file']['media_kind'] = 'image'
@@ -520,11 +521,13 @@ class MainChatClient:
         on_event: Callable[[dict], None],
         on_approval_hint: Callable[[], None] | None = None,
         on_widget_state_updated: Callable[[str, str | None, int | None], None] | None = None,
+        on_session_hint: Callable[[str | None], None] | None = None,
     ):
         self.cookie_provider = cookie_provider
         self.on_event = on_event
         self.on_approval_hint = on_approval_hint
         self.on_widget_state_updated = on_widget_state_updated
+        self.on_session_hint = on_session_hint
         self._send_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._auth_cache: dict[str, Any] = {}
@@ -620,12 +623,22 @@ class MainChatClient:
                 self.invalidate_auth_cache(keep_last_vm_id=True)
             raise safe from None
 
-    def send_text(self, text: str, request_id: str) -> dict:
+    def send_text(self, text: str, request_id: str, *, session_id: str | None = None) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must not be empty")
+        if session_id:
+            return self._send_items([{"type":"text", "text":text}], request_id, session_id=session_id)
         return self._send_items([{"type":"text", "text":text}], request_id)
 
-    def send_option_selection(self, text: str, widget: dict, option_index: int, request_id: str) -> dict:
+    def send_option_selection(
+        self,
+        text: str,
+        widget: dict,
+        option_index: int,
+        request_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict:
         """Submit a quick-reply option selection with options_widget provenance."""
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must not be empty")
@@ -634,7 +647,12 @@ class MainChatClient:
             metadata = {
                 "message_origin": build_option_message_origin(widget, option_index, str(uuid.uuid4()))
             }
-        result = self._send_items([{"type": "text", "text": text}], request_id, metadata=metadata)
+        result = self._send_items(
+            [{"type": "text", "text": text}],
+            request_id,
+            metadata=metadata,
+            session_id=session_id,
+        )
         # Best-effort cross-client widget state persistence; never resend chat or fail the turn.
         if (
             result.get("status") == "accepted"
@@ -671,17 +689,20 @@ class MainChatClient:
             if gateway is not None:
                 gateway.close()
 
-    def send_file(self, name: str, mime_type: str, data: bytes, request_id: str) -> dict:
+    def send_file(self, name: str, mime_type: str, data: bytes, request_id: str, *, session_id: str | None = None) -> dict:
         if not isinstance(data, bytes) or not data:
             raise FileError('empty_attachment')
         if len(data) > MAX_FILE_BYTES:
             raise FileError('file_too_large')
         if len(data) > INLINE_FILE_BYTES:
             item = self.prepare_file_reference(name, mime_type, data, request_id)
-            return self.send_file_reference(item, request_id)
+            return self.send_file_reference(item, request_id, session_id=session_id)
         mime_type = mime_type if isinstance(mime_type, str) and re.fullmatch(r'[\w.+-]+/[\w.+-]+', mime_type) else 'application/octet-stream'
-        return self._send_items([{'type':'file', 'filename':filename(name),
-            'mime_type':mime_type, 'data_base64':base64.b64encode(data).decode('ascii')}], request_id)
+        items = [{'type':'file', 'filename':filename(name),
+            'mime_type':mime_type, 'data_base64':base64.b64encode(data).decode('ascii')}]
+        if session_id:
+            return self._send_items(items, request_id, session_id=session_id)
+        return self._send_items(items, request_id)
 
     def prepare_file_reference(self, name: str, mime_type: str, data: bytes, request_id: str) -> dict:
         """Upload only, without invoking the agent. A full restart overwrites
@@ -737,10 +758,13 @@ class MainChatClient:
         checked['filename'] = filename(checked['filename'])
         return checked
 
-    def send_file_reference(self, item: dict, request_id: str) -> dict:
-        return self._send_items([self._file_reference_item(item)], request_id)
+    def send_file_reference(self, item: dict, request_id: str, *, session_id: str | None = None) -> dict:
+        checked = [self._file_reference_item(item)]
+        if session_id:
+            return self._send_items(checked, request_id, session_id=session_id)
+        return self._send_items(checked, request_id)
 
-    def send_image_references(self, images: list[dict], text: str, request_id: str) -> dict:
+    def send_image_references(self, images: list[dict], text: str, request_id: str, *, session_id: str | None = None) -> dict:
         if not isinstance(images, list) or not 1 <= len(images) <= 10 or not isinstance(text, str) or len(text) > 20000:
             raise FileError('invalid_image_reference')
         items = [self._file_reference_item(item) for item in images]
@@ -750,9 +774,18 @@ class MainChatClient:
             raise FileError('image_batch_size_limit')
         if text.strip():
             items.append({'type':'text','text':text})
+        if session_id:
+            return self._send_items(items, request_id, session_id=session_id)
         return self._send_items(items, request_id)
 
-    def _send_items(self, items: list[dict], request_id: str, *, metadata: dict | None = None) -> dict:
+    def _send_items(
+        self,
+        items: list[dict],
+        request_id: str,
+        *,
+        metadata: dict | None = None,
+        session_id: str | None = None,
+    ) -> dict:
         if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
             raise ValueError("request_id must be a nonempty string of at most 256 characters")
         with self._send_lock:
@@ -772,6 +805,8 @@ class MainChatClient:
                     "items": items,
                     "node_id": self._node_id,
                 }
+                if isinstance(session_id, str) and session_id:
+                    body["session_id"] = session_id
                 if isinstance(metadata, dict) and metadata:
                     body["metadata"] = metadata
                 acknowledgement = gateway.call_json("chat.stream", body=body, timeout=CALL_TIMEOUT)
@@ -901,15 +936,138 @@ class MainChatClient:
         finally:
             gateway.close()
 
-    def history(self, after_seq: int = 0, limit: int = HISTORY_WINDOW) -> list[dict]:
-        if not isinstance(after_seq, int) or after_seq < 0 or not isinstance(limit, int) or limit < 1:
-            raise ValueError("after_seq must be nonnegative and limit must be positive")
-        return self._history(after_seq, limit)
-
-    def _history(self, after_seq: int, limit: int, stop_event=None) -> list[dict]:
+    def cancel_chat(self, session_id: str | None = None, stop_event=None) -> dict:
+        """Cancel an in-flight Muse generation turn in the main chat or a side session."""
         gateway = self._connect(stop_event)
         try:
-            response = gateway.call_json("chat.history", body={"limit": limit}, timeout=CALL_TIMEOUT)
+            body = {"session_id": session_id} if isinstance(session_id, str) and session_id else {}
+            response = gateway.call_json("chat.cancel", body=body, timeout=CALL_TIMEOUT)
+            if not isinstance(response, dict):
+                return {"cancelled": False, "message_id": None}
+            return {
+                "cancelled": bool(response.get("cancelled")),
+                "message_id": response.get("message_id") if isinstance(response.get("message_id"), str) else None,
+            }
+        except _Cancelled:
+            raise
+        except Exception as error:
+            raise _safe_error(error, "cancel") from None
+        finally:
+            gateway.close()
+
+    def list_sessions(self, *, include_archived: bool = False, stop_event=None) -> list[dict]:
+        """List Muse chat sessions, main chat first then pinned/newest side sessions."""
+        gateway = self._connect(stop_event)
+        try:
+            response = gateway.call_json("sessions.list", timeout=CALL_TIMEOUT)
+            raw_list = response.get("sessions") if isinstance(response, dict) else None
+            if not isinstance(raw_list, list):
+                return []
+            rows: list[dict] = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                archived = bool(item.get("archived"))
+                if archived and not include_archived:
+                    continue
+                is_thread = bool(item.get("is_thread"))
+                sid = item.get("session_id")
+                if is_thread and (not isinstance(sid, str) or not sid):
+                    continue
+                raw_title = item.get("title")
+                title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else ("主聊天" if not is_thread else "未命名会话")
+                updated = _integer(item.get("updated_at_ms")) or _integer(item.get("last_message_at_ms")) or 0
+                rows.append({
+                    "session_id": sid if is_thread else None,
+                    "raw_session_id": sid if isinstance(sid, str) else None,
+                    "title": title,
+                    "is_thread": is_thread,
+                    "pinned": bool(item.get("pinned")),
+                    "archived": archived,
+                    "updated_at_ms": updated,
+                })
+            rows.sort(key=lambda r: (r["session_id"] is not None, not r["pinned"], -r["updated_at_ms"]))
+            return rows
+        except _Cancelled:
+            raise
+        except Exception as error:
+            raise _safe_error(error, "sessions_list") from None
+        finally:
+            gateway.close()
+
+    def start_session(self, title: str | None = None, stop_event=None) -> dict:
+        """Create a new persistent side session and optionally set its title."""
+        clean_title = title.strip()[:120] if isinstance(title, str) and title.strip() else None
+        gateway = self._connect(stop_event)
+        try:
+            res = gateway.call_json(
+                "session.start",
+                body={
+                    "method": "/api/session/start",
+                    "params": {"origin": "fresh", "lifecycle": "persistent"},
+                },
+                timeout=CALL_TIMEOUT,
+            )
+            sid = (res.get("session_id") or res.get("id")) if isinstance(res, dict) else None
+            if not isinstance(sid, str) or not sid:
+                raise MuseError("session_id_missing", "session_start", retryable=False)
+            final_title = clean_title or "新会话"
+            renamed = False
+            if clean_title:
+                try:
+                    gateway.call_json(
+                        "session.rename",
+                        body={"session_id": sid, "title": clean_title},
+                        timeout=CALL_TIMEOUT,
+                    )
+                    renamed = True
+                except Exception:
+                    LOGGER.warning("muse_session_rename_after_start_failed")
+            return {"session_id": sid, "title": final_title, "renamed": renamed}
+        except _Cancelled:
+            raise
+        except MuseError:
+            raise
+        except Exception as error:
+            raise _safe_error(error, "session_start") from None
+        finally:
+            gateway.close()
+
+    def rename_session(self, session_id: str, title: str, stop_event=None) -> dict:
+        """Rename an existing side session."""
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id must not be empty")
+        clean_title = title.strip()[:120] if isinstance(title, str) else ""
+        if not clean_title:
+            raise ValueError("title must not be empty")
+        gateway = self._connect(stop_event)
+        try:
+            gateway.call_json(
+                "session.rename",
+                body={"session_id": session_id, "title": clean_title},
+                timeout=CALL_TIMEOUT,
+            )
+            return {"session_id": session_id, "title": clean_title}
+        except _Cancelled:
+            raise
+        except Exception as error:
+            raise _safe_error(error, "session_rename") from None
+        finally:
+            gateway.close()
+
+    def history(self, after_seq: int = 0, limit: int = HISTORY_WINDOW, *, session_id: str | None = None) -> list[dict]:
+        if not isinstance(after_seq, int) or after_seq < 0 or not isinstance(limit, int) or limit < 1:
+            raise ValueError("after_seq must be nonnegative and limit must be positive")
+        return self._history(after_seq, limit, session_id=session_id)
+
+    def _history(self, after_seq: int, limit: int, stop_event=None, *, session_id: str | None = None) -> list[dict]:
+        gateway = self._connect(stop_event)
+        try:
+            scoped = isinstance(session_id, str) and bool(session_id)
+            body: dict[str, Any] = {"limit": limit}
+            if scoped:
+                body["session_id"] = session_id
+            response = gateway.call_json("chat.history", body=body, timeout=CALL_TIMEOUT)
             if not isinstance(response, dict) or not isinstance(response.get("chat_events"), list):
                 raise MuseError("history_shape_changed", "history", retryable=False)
             rows = []
@@ -917,15 +1075,21 @@ class MainChatClient:
                 if not isinstance(event, dict):
                     continue
                 if event.get('event_name') == 'delta.presentation':
-                    for row in _normalized_presentations(event, source='history'):
+                    for row in _normalized_presentations(event, source='history', allow_thread=scoped):
                         if row['seq'] > after_seq:
+                            if scoped:
+                                row['session_id'] = session_id
+                                row['session_scoped'] = True
                             rows.append(row)
                     continue
                 elif event.get('event_name') in ('message.user', 'message.assistant'):
-                    row = _normalized(event, source='history')
+                    row = _normalized(event, source='history', allow_thread=scoped)
                 else:
                     continue
                 if row is not None and row["seq"] is not None and row["seq"] > after_seq:
+                    if scoped:
+                        row['session_id'] = session_id
+                        row['session_scoped'] = True
                     rows.append(row)
             return sorted(rows, key=lambda row: row["seq"])
         except _Cancelled:
@@ -978,6 +1142,11 @@ class MainChatClient:
                     name = event.get("event")
                     if name == "approvals.snapshot":
                         put(_APPROVAL_HINT)
+                        continue
+                    if name == "sessions.updated":
+                        s_payload = event.get("payload")
+                        sid = s_payload.get("session_id") if isinstance(s_payload, dict) else None
+                        put((_SESSION_UPDATE_EVENT, sid if isinstance(sid, str) and sid else None))
                         continue
                     if name == "widget.state_updated":
                         w_payload = event.get("payload")
@@ -1149,6 +1318,13 @@ class MainChatClient:
                             self.on_widget_state_updated(item[1], item[2], item[3])
                         except Exception:
                             LOGGER.warning("muse_widget_state_callback_failed")
+                elif isinstance(item, tuple) and len(item) == 2 and item[0] == _SESSION_UPDATE_EVENT:
+                    backoff = 1.0
+                    if callable(self.on_session_hint):
+                        try:
+                            self.on_session_hint(item[1])
+                        except Exception:
+                            LOGGER.warning("muse_session_hint_failed")
                 elif isinstance(item, dict):
                     emit(item)
                     backoff = 1.0
